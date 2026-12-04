@@ -107,4 +107,14 @@ class SecurityTests(unittest.TestCase):
         rid='omx-'+'a'*32
         self.assertEqual(app.recording_rows([{'id':rid,'stream':{'name':'live'},'state':'recording','filePath':'secret'},{'id':'external'}]),[{'id':rid,'stream':'live','state':'recording'}])
         self.assertEqual(app.recording_rows({'id':rid}),[])
+    def test_brand_validation(self):
+        self.assertEqual(app.validate_brand({'name':'  Omnix  ','subtitle':'ระบบสตรีมมิง'}),{'name':'Omnix','subtitle':'ระบบสตรีมมิง'})
+        for name in ('','x'*61,'bad\nname'):
+            with self.assertRaises(ValueError): app.validate_brand({'name':name,'subtitle':'Test'})
+    def test_audit_database(self):
+        with tempfile.TemporaryDirectory() as d:
+            with patch.object(app,'AUTHDB',Path(d)/'audit.sqlite3'):
+                app.audit('branding_updated')
+                app.audit('invalid event')
+                self.assertEqual([r['event'] for r in app.audit_rows()],['branding_updated'])
 if __name__=='__main__': unittest.main()
