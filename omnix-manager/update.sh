@@ -7,9 +7,9 @@ DEST=/opt/omnix-gostream
 [[ -f "$DEST/app.py" && -f /etc/omnix-gostream/password.hash ]]
 systemctl is-active --quiet omnix-gostream
 nginx -t
-/usr/bin/python3 -m py_compile app.py control.py
+/usr/bin/python3 -m py_compile app.py control.py collect.py
 /usr/bin/python3 -m unittest -v test_security
-BACKUP=$(mktemp -d /root/gostream-pre-rc6.XXXXXXXX)
+BACKUP=$(mktemp -d /root/gostream-pre-rc7.XXXXXXXX)
 cp -a "$DEST/app.py" "$BACKUP/app.py"
 echo "Rollback copy: $BACKUP/app.py"
 install -d -o gostream -g gostream -m 0700 /var/lib/omnix-gostream/auth
@@ -29,6 +29,7 @@ if [[ -e "$DROP/60-rc6-auth.conf" ]]; then
 fi
 rollback() {
     echo "Update failed; restoring previous manager"
+    systemctl disable --now omnix-gostream-analytics.timer 2>/dev/null || true
     install -m 0644 "$BACKUP/app.py" "$DEST/app.py"
     if [[ -e "$BACKUP/dropin" ]]; then
         cp -a "$BACKUP/dropin" "$DROP/60-rc6-auth.conf"
@@ -55,5 +56,38 @@ for i in $(seq 1 15); do
 done
 [[ "$ok" == 1 ]]
 [[ "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/manager/login)" == 200 ]]
+install -d -o gostream -g gostream -m 0700 /var/lib/omnix-gostream/analytics
+install -m 0644 collect.py "$DEST/collect.py"
+cat >/etc/systemd/system/omnix-gostream-analytics.service <<'UNIT'
+[Unit]
+Description=GoStream host telemetry collector
+[Service]
+Type=oneshot
+User=gostream
+Group=gostream
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/omnix-gostream/collect.py
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/omnix-gostream/analytics
+CapabilityBoundingSet=
+TimeoutStartSec=15
+UNIT
+cat >/etc/systemd/system/omnix-gostream-analytics.timer <<'UNIT'
+[Unit]
+Description=Collect GoStream host telemetry every minute
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=60s
+[Install]
+WantedBy=timers.target
+UNIT
+# AI request timeout may need more than the existing 15-second worker limit.
+# Keep the existing Gunicorn timeout unchanged; use a fast private inference server.
+systemctl daemon-reload
+systemctl start omnix-gostream-analytics.service
+systemctl enable --now omnix-gostream-analytics.timer
 trap - ERR
-echo "RC6 manager installed. Verify authenticated dashboard and streaming playback. OME untouched."
+echo "RC7 manager installed. Verify authenticated dashboard, reports and streaming playback. OME untouched."
