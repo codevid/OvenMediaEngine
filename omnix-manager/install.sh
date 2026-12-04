@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 027
+cd "$(dirname "$0")"
+[[ $EUID == 0 ]] || { echo "Run as root"; exit 1; }
+DOMAIN=${1:?Usage: sudo bash install.sh domain admin-ip-or-cidr}
+ALLOW=${2:?Provide administrator public IP or CIDR}
+python3 - "$DOMAIN" "$ALLOW" <<'PY'
+import sys,re,ipaddress
+assert re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]{1,251}[a-zA-Z0-9]',sys.argv[1]) and '..' not in sys.argv[1]
+n=ipaddress.ip_network(sys.argv[2],strict=False)
+assert n.prefixlen>0
+PY
+[[ ! -e /etc/omnix-gostream ]] || { echo "Already installed; do not overwrite credentials"; exit 1; }
+[[ ! -e /etc/nginx ]] && ! command -v nginx >/dev/null || { echo "Existing nginx detected; manual integration required"; exit 1; }
+[[ -r /etc/letsencrypt/live/$DOMAIN/fullchain.pem && -r /etc/letsencrypt/live/$DOMAIN/privkey.pem ]]
+[[ "$(docker inspect -f '{{.HostConfig.NetworkMode}}' ovenmediaengine)" == host ]]
+[[ "$(docker inspect -f '{{.State.Running}}' ovenmediaengine)" == true ]]
+for port in 80 443 18080; do
+  [[ -z "$(ss -H -ltn "sport = :$port")" ]] || { echo "TCP $port busy"; exit 1; }
+done
+apt-get update
+apt-get install -y python3-flask gunicorn nginx
+systemctl stop nginx
+rm -f /etc/nginx/sites-enabled/default
+getent passwd gostream >/dev/null || useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin gostream
+install -d -m 0755 /opt/omnix-gostream /var/lib/omnix-gostream
+install -d -o root -g gostream -m 0750 /etc/omnix-gostream
+install -m 0644 app.py /opt/omnix-gostream/app.py
+install -m 0700 control.py /opt/omnix-gostream/control.py
+python3 - "$DOMAIN" <<'PY'
+import getpass,secrets,sys,os,grp
+from pathlib import Path
+from werkzeug.security import generate_password_hash
+p=getpass.getpass('Admin password (min 16 characters): ')
+if len(p)<16 or p!=getpass.getpass('Confirm password: '): raise SystemExit('Password invalid')
+for name,value in [('password.hash',generate_password_hash(p,method='pbkdf2:sha256:600000')),('csrf',secrets.token_urlsafe(32)),('origin','https://'+sys.argv[1])]:
+    path=Path('/etc/omnix-gostream')/name
+    path.write_text(value)
+    os.chown(path,0,grp.getgrnam('gostream').gr_gid)
+    os.chmod(path,0o640)
+PY
+/usr/bin/python3 /opt/omnix-gostream/control.py snapshot
+cat >/etc/systemd/system/omnix-gostream.service <<'UNIT'
+[Unit]
+Description=Omnix GoStream Manager
+After=network.target
+[Service]
+User=gostream
+Group=gostream
+WorkingDirectory=/opt/omnix-gostream
+ExecStart=/usr/bin/gunicorn --bind 127.0.0.1:18080 --workers 2 --timeout 15 app:app
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+CPUQuota=200%
+MemoryMax=2G
+[Install]
+WantedBy=multi-user.target
+UNIT
+cat >/etc/systemd/system/omnix-gostream-snapshot.service <<'UNIT'
+[Unit]
+Description=GoStream read-only discovery snapshot
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/omnix-gostream/control.py snapshot
+UMask=0077
+UNIT
+cat >/etc/systemd/system/omnix-gostream-snapshot.timer <<'UNIT'
+[Unit]
+Description=Refresh GoStream discovery
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=30s
+[Install]
+WantedBy=timers.target
+UNIT
+cat >/etc/nginx/conf.d/omnix-gostream.conf <<EOF
+limit_req_zone \$binary_remote_addr zone=gostream_limit:10m rate=5r/s;
+server {
+    listen 443 ssl;
+    server_name $DOMAIN;
+    ssl_certificate /etc/letsencrypt/live/$DOMAIN/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$DOMAIN/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    client_max_body_size 16k;
+    allow 127.0.0.1;
+    allow $ALLOW;
+    deny all;
+    location = / { return 302 /manager/; }
+    location /manager/ {
+        limit_req zone=gostream_limit burst=10 nodelay;
+        proxy_pass http://127.0.0.1:18080;
+        proxy_set_header Host $DOMAIN;
+        proxy_set_header Authorization \$http_authorization;
+        proxy_set_header Origin \$http_origin;
+    }
+    location / { return 404; }
+}
+EOF
+nginx -t
+install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy
+cat >/etc/letsencrypt/renewal-hooks/deploy/omnix-gostream-nginx <<'HOOK'
+#!/bin/sh
+systemctl reload nginx
+HOOK
+chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/omnix-gostream-nginx
+systemctl daemon-reload
+systemctl enable --now omnix-gostream.service omnix-gostream-snapshot.timer nginx
+echo "Open https://$DOMAIN/manager/ from $ALLOW (username admin). OME unchanged."
