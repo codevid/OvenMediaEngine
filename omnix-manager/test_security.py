@@ -32,9 +32,14 @@ class SecurityTests(unittest.TestCase):
                 self.assertEqual(client.get('/manager/',base_url=base).status_code,303)
                 self.assertEqual(client.get('/manager/metrics',base_url=base).status_code,401)
                 self.assertEqual(client.post('/manager/login',base_url=base).status_code,403)
-                self.assertEqual(client.get('/manager/login',base_url=base).status_code,200)
+                login_page=client.get('/manager/login',base_url=base)
+                self.assertEqual(login_page.status_code,200)
+                self.assertEqual(login_page.headers['Referrer-Policy'],'same-origin')
                 with client.session_transaction() as sess: csrf=sess['csrf']
                 data={'csrf':csrf,'username':'admin','password':'test-only-password'}
+                self.assertEqual(client.get('/manager/login',base_url=base).status_code,200)
+                self.assertEqual(client.post('/manager/login',base_url=base,headers={'Origin':'null'},data=data).status_code,403)
+                self.assertEqual(client.post('/manager/login',base_url=base,data=data).status_code,403)
                 self.assertEqual(client.post('/manager/login',base_url=base,headers={'Origin':'https://evil.example'},data=data).status_code,403)
                 response=client.post('/manager/login',base_url=base,headers={'Origin':base},data=data)
                 self.assertEqual(response.status_code,303)
