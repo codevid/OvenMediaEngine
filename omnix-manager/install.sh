@@ -12,8 +12,18 @@ if sys.argv[2] != "public":
     n=ipaddress.ip_network(sys.argv[2],strict=False)
     assert n.prefixlen>0
 PY
-[[ ! -e /etc/omnix-gostream ]] || { echo "Already installed; do not overwrite credentials"; exit 1; }
-[[ ! -e /etc/nginx ]] && ! command -v nginx >/dev/null || { echo "Existing nginx detected; manual integration required"; exit 1; }
+RECOVER=${GOSTREAM_RECOVER_PARTIAL:-0}
+if [[ "$RECOVER" == 1 ]]; then
+    [[ -d /etc/omnix-gostream && ! -L /etc/omnix-gostream ]] || { echo "No partial installation directory"; exit 1; }
+    for f in /etc/omnix-gostream/password.hash /etc/omnix-gostream/csrf /etc/omnix-gostream/origin /etc/systemd/system/omnix-gostream.service /etc/systemd/system/omnix-gostream-snapshot.service /etc/systemd/system/omnix-gostream-snapshot.timer /etc/nginx/conf.d/omnix-gostream.conf; do
+        [[ ! -e "$f" && ! -L "$f" ]] || { echo "Recovery refused: existing $f"; exit 1; }
+    done
+    if systemctl is-active --quiet nginx; then echo "Stop and review existing nginx first"; exit 1; fi
+    [[ -z "$(find /etc/nginx/sites-enabled /etc/nginx/conf.d -mindepth 1 -maxdepth 1 ! -name default -print 2>/dev/null)" ]] || { echo "Other nginx sites detected"; exit 1; }
+else
+    [[ ! -e /etc/omnix-gostream ]] || { echo "Existing or partial installation; see README recovery"; exit 1; }
+    [[ ! -e /etc/nginx ]] && ! command -v nginx >/dev/null || { echo "Existing nginx detected; manual integration required"; exit 1; }
+fi
 [[ -r /etc/letsencrypt/live/$DOMAIN/fullchain.pem && -r /etc/letsencrypt/live/$DOMAIN/privkey.pem ]]
 [[ "$(docker inspect -f '{{.HostConfig.NetworkMode}}' ovenmediaengine)" == host ]]
 [[ "$(docker inspect -f '{{.State.Running}}' ovenmediaengine)" == true ]]
@@ -29,12 +39,20 @@ install -d -m 0755 /opt/omnix-gostream /var/lib/omnix-gostream
 install -d -o root -g gostream -m 0750 /etc/omnix-gostream
 install -m 0644 app.py /opt/omnix-gostream/app.py
 install -m 0700 control.py /opt/omnix-gostream/control.py
+[[ -t 0 && -t 1 ]] || { echo "Interactive terminal required"; exit 1; }
 python3 - "$DOMAIN" <<'PY'
 import getpass,secrets,sys,os,grp
 from pathlib import Path
 from werkzeug.security import generate_password_hash
-p=getpass.getpass('Admin password (min 16 characters): ')
-if len(p)<16 or p!=getpass.getpass('Confirm password: '): raise SystemExit('Password invalid')
+while True:
+    p=getpass.getpass('Admin password (min 16 characters): ')
+    if len(p)<16:
+        print('Password too short; try again.',file=sys.stderr)
+        continue
+    if p!=getpass.getpass('Confirm password: '):
+        print('Passwords differ; try again.',file=sys.stderr)
+        continue
+    break
 for name,value in [('password.hash',generate_password_hash(p,method='pbkdf2:sha256:600000')),('csrf',secrets.token_urlsafe(32)),('origin','https://'+sys.argv[1])]:
     path=Path('/etc/omnix-gostream')/name
     path.write_text(value)
