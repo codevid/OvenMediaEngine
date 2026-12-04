@@ -61,7 +61,11 @@ def read_json(path):
 @app.before_request
 def auth():
     if request.path=='/manager/login':
-        if request.method=='POST' and not csrf_valid(): abort(403)
+        if request.method=='POST' and not csrf_valid():
+            expected=(ETC/'origin').read_text().strip()
+            reason='origin_missing_or_null' if request.headers.get('Origin') in (None,'null') else ('origin_mismatch' if request.headers.get('Origin')!=expected else 'session_or_csrf_mismatch')
+            audit('login_csrf_rejected_'+reason)
+            return Response('Login security check failed. Open /manager/login again in a fresh private window using the configured HTTPS domain.',403,mimetype='text/plain')
         return
     if not authenticated():
         if request.path=='/manager/' and request.method in ('GET','HEAD'):
@@ -76,8 +80,9 @@ def login():
     mfa=(ETC/'totp.secret').exists()
     if request.method=='GET':
         if authenticated(): return redirect('/manager/',code=303)
-        session.clear()
-        session['csrf']=secrets.token_urlsafe(32)
+        if not session.get('csrf'):
+            session.clear()
+            session['csrf']=secrets.token_urlsafe(32)
         return render_template_string(LOGIN,csrf=session['csrf'],mfa=mfa,error='')
     now=int(time.time())
     with db() as c:
@@ -128,7 +133,7 @@ def headers(response):
     response.headers['Cache-Control']='no-store'
     response.headers['X-Content-Type-Options']='nosniff'
     response.headers['X-Frame-Options']='DENY'
-    response.headers['Referrer-Policy']='no-referrer'
+    response.headers['Referrer-Policy']='same-origin'
     response.headers['Content-Security-Policy']="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
     return response
 
