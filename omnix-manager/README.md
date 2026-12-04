@@ -69,3 +69,6 @@ bash -n install.sh
 sudo env GOSTREAM_RECOVER_PARTIAL=1 bash install.sh YOUR_DOMAIN
 ``
 The recovery mode refuses existing credential files, GoStream units, nginx site configuration, other enabled nginx sites and active nginx. Do not delete existing credentials or sites to bypass these checks. Invalid passwords now prompt again instead of aborting. Recovery does not restart OME. Other partial installation stages still require manual review. No live Ubuntu integration test has been run.
+
+## RC2 upgrade for an existing RC1 installation
+From the existing clone, fetch and switch to omnix-gostream-manager-rc2, then run sudo bash update.sh from omnix-manager. The updater only replaces app.py, tests syntax and regression suite before installation, backs up the installed app and restarts only the manager service. HTTP 401 is a limited liveness check, not authenticated integration testing. Verify dashboard, SSL, CPU/network sampling and existing streaming manually. No password, nginx, Docker or OME XML change. REST inventory requires separately secured API activation. Recording, restreaming, encoding editor, AI and settings remain reserved modules; no complete production claim. Public Basic authentication still lacks MFA. No live server test or dependency scan has been performed. For clean RC2 installations use install.sh as above but clone the RC2 branch.
