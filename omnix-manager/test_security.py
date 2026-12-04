@@ -45,4 +45,15 @@ class SecurityTests(unittest.TestCase):
             info,stats=app.stream_details('default','app','test')
             self.assertEqual(info,{'name':'test'})
             self.assertEqual(stats,{'totalConnections':3,'connections':{'webrtc':2}})
+    def test_media_profile(self):
+        from xml.etree import ElementTree as ET
+        root=ET.fromstring(app.media_profile('balanced',30))
+        self.assertEqual(root.findtext('OutputStreamName'),'${OriginStreamName}_balanced')
+        self.assertEqual(len(root.findall('Encodes/Video')),2)
+        names={n.text for n in root.findall('Encodes/*/Name')}
+        for rendition in root.findall('Playlist/Rendition'):
+            self.assertIn(rendition.findtext('Video'),names)
+            self.assertIn(rendition.findtext('Audio'),names)
+        for preset,fps in [('invalid',30),('mobile',999),('../x',25)]:
+            with self.assertRaises(ValueError): app.media_profile(preset,fps)
 if __name__=='__main__': unittest.main()
