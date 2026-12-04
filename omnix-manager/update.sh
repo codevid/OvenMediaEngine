@@ -9,24 +9,51 @@ systemctl is-active --quiet omnix-gostream
 nginx -t
 /usr/bin/python3 -m py_compile app.py control.py
 /usr/bin/python3 -m unittest -v test_security
-BACKUP=$(mktemp -d /root/gostream-rc1-backup.XXXXXXXX)
+BACKUP=$(mktemp -d /root/gostream-pre-rc6.XXXXXXXX)
 cp -a "$DEST/app.py" "$BACKUP/app.py"
 echo "Rollback copy: $BACKUP/app.py"
+install -d -o gostream -g gostream -m 0700 /var/lib/omnix-gostream/auth
+if [[ ! -e /etc/omnix-gostream/session.key ]]; then
+    /usr/bin/python3 - <<'PY'
+import os,secrets,grp
+with open('/etc/omnix-gostream/session.key','xb') as f:
+    os.fchmod(f.fileno(),0o640)
+    os.fchown(f.fileno(),0,grp.getgrnam('gostream').gr_gid)
+    f.write(secrets.token_bytes(32))
+PY
+fi
+DROP=/etc/systemd/system/omnix-gostream.service.d
+install -d -m 0755 "$DROP"
+if [[ -e "$DROP/60-rc6-auth.conf" ]]; then
+    cp -a "$DROP/60-rc6-auth.conf" "$BACKUP/dropin"
+fi
 rollback() {
     echo "Update failed; restoring previous manager"
     install -m 0644 "$BACKUP/app.py" "$DEST/app.py"
+    if [[ -e "$BACKUP/dropin" ]]; then
+        cp -a "$BACKUP/dropin" "$DROP/60-rc6-auth.conf"
+    else
+        rm -f "$DROP/60-rc6-auth.conf"
+    fi
+    systemctl daemon-reload
     systemctl restart omnix-gostream || true
 }
 trap rollback ERR
+cat >"$DROP/60-rc6-auth.conf" <<'UNIT'
+[Service]
+ReadWritePaths=/var/lib/omnix-gostream/auth
+UNIT
+systemctl daemon-reload
 install -m 0644 app.py "$DEST/app.py.new"
 mv -f "$DEST/app.py.new" "$DEST/app.py"
 systemctl restart omnix-gostream
 ok=0
 for i in $(seq 1 15); do
     code=$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/manager/ || true)
-    if [[ "$code" == 401 ]]; then ok=1; break; fi
+    if [[ "$code" == 303 ]]; then ok=1; break; fi
     sleep 1
 done
 [[ "$ok" == 1 ]]
+[[ "$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/manager/login)" == 200 ]]
 trap - ERR
-echo "RC2 manager installed. Verify authenticated dashboard and streaming playback. OME untouched."
+echo "RC6 manager installed. Verify authenticated dashboard and streaming playback. OME untouched."
