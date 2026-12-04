@@ -35,4 +35,14 @@ class SecurityTests(unittest.TestCase):
                 self.assertEqual(client.post('/manager/draft',headers={'Authorization':auth}).status_code,403)
                 self.assertEqual(client.post('/manager/draft',headers={'Authorization':auth,'Origin':'https://evil.example'},data={'csrf':'test-token'}).status_code,403)
                 self.assertEqual(client.post('/manager/draft',headers={'Authorization':auth,'Origin':'https://example.org'},data={'csrf':'wrong'}).status_code,403)
+    def test_stream_paths(self):
+        self.assertEqual(app.stream_path('default','app','test'),'/v1/vhosts/default/apps/app/streams/test')
+        for bad in ('../other','..','a/b','a?b','a%2fb','https://example.org'):
+            with self.assertRaises(ValueError):
+                app.stream_path('default','app',bad)
+    def test_stream_stats_filter(self):
+        with patch.object(app,'api_get',side_effect=[['default'],['app'],['test'],{'name':'test','sourceUrl':'rtsp://secret'}, {'totalConnections':3,'connections':{'webrtc':2,'unknown':8},'secret':'hidden'}]):
+            info,stats=app.stream_details('default','app','test')
+            self.assertEqual(info,{'name':'test'})
+            self.assertEqual(stats,{'totalConnections':3,'connections':{'webrtc':2}})
 if __name__=='__main__': unittest.main()
