@@ -26,15 +26,27 @@ class SecurityTests(unittest.TestCase):
             p=Path(d)
             (p/'password.hash').write_text(generate_password_hash('test-only-password'))
             (p/'origin').write_text('https://example.org')
-            (p/'csrf').write_text('test-token')
-            import base64
-            auth='Basic '+base64.b64encode(b'admin:test-only-password').decode()
-            with patch.object(app,'ETC',p):
+            with patch.object(app,'ETC',p), patch.object(app,'AUTHDB',p/'sessions.sqlite3'), patch.object(app.app,'secret_key',b'test-key-only'):
                 client=app.app.test_client()
-                self.assertEqual(client.get('/manager/').status_code,401)
-                self.assertEqual(client.post('/manager/draft',headers={'Authorization':auth}).status_code,403)
-                self.assertEqual(client.post('/manager/draft',headers={'Authorization':auth,'Origin':'https://evil.example'},data={'csrf':'test-token'}).status_code,403)
-                self.assertEqual(client.post('/manager/draft',headers={'Authorization':auth,'Origin':'https://example.org'},data={'csrf':'wrong'}).status_code,403)
+                base='https://example.org'
+                self.assertEqual(client.get('/manager/',base_url=base).status_code,303)
+                self.assertEqual(client.get('/manager/metrics',base_url=base).status_code,401)
+                self.assertEqual(client.post('/manager/login',base_url=base).status_code,403)
+                self.assertEqual(client.get('/manager/login',base_url=base).status_code,200)
+                with client.session_transaction() as sess: csrf=sess['csrf']
+                data={'csrf':csrf,'username':'admin','password':'test-only-password'}
+                self.assertEqual(client.post('/manager/login',base_url=base,headers={'Origin':'https://evil.example'},data=data).status_code,403)
+                response=client.post('/manager/login',base_url=base,headers={'Origin':base},data=data)
+                self.assertEqual(response.status_code,303)
+                self.assertIn('HttpOnly',response.headers['Set-Cookie'])
+                self.assertIn('Secure',response.headers['Set-Cookie'])
+                with client.session_transaction() as sess: csrf=sess['csrf']
+                self.assertEqual(client.post('/manager/draft',base_url=base,headers={'Origin':base},data={'csrf':'wrong'}).status_code,403)
+                self.assertEqual(client.post('/manager/logout',base_url=base,headers={'Origin':base},data={'csrf':csrf}).status_code,303)
+                self.assertEqual(client.get('/manager/metrics',base_url=base).status_code,401)
+    def test_totp(self):
+        self.assertEqual(app.totp_match('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ','287082',59),1)
+        self.assertIsNone(app.totp_match('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ','not-a-code',59))
     def test_stream_paths(self):
         self.assertEqual(app.stream_path('default','app','test'),'/v1/vhosts/default/apps/app/streams/test')
         for bad in ('../other','..','a/b','a?b','a%2fb','https://example.org'):
