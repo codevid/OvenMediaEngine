@@ -26,7 +26,7 @@ class SecurityTests(unittest.TestCase):
             p=Path(d)
             (p/'password.hash').write_text(generate_password_hash('test-only-password'))
             (p/'origin').write_text('https://example.org')
-            with patch.object(app,'ETC',p), patch.object(app,'AUTHDB',p/'sessions.sqlite3'), patch.object(app.app,'secret_key',b'test-key-only'):
+            with patch.object(app,'ETC',p), patch.object(app,'AUTHDB',p/'sessions.sqlite3'), patch.dict(app.app.config,{'SECRET_KEY':b'test-key-only'}):
                 client=app.app.test_client()
                 base='https://example.org'
                 self.assertEqual(client.get('/manager/',base_url=base).status_code,303)
