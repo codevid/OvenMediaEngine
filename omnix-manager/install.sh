@@ -3,13 +3,14 @@ set -euo pipefail
 umask 027
 cd "$(dirname "$0")"
 [[ $EUID == 0 ]] || { echo "Run as root"; exit 1; }
-DOMAIN=${1:?Usage: sudo bash install.sh domain admin-ip-or-cidr}
-ALLOW=${2:?Provide administrator public IP or CIDR}
+DOMAIN=${1:?Usage: sudo bash install.sh domain [admin-ip-or-cidr]}
+ALLOW=${2:-public}
 python3 - "$DOMAIN" "$ALLOW" <<'PY'
 import sys,re,ipaddress
 assert re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]{1,251}[a-zA-Z0-9]',sys.argv[1]) and '..' not in sys.argv[1]
-n=ipaddress.ip_network(sys.argv[2],strict=False)
-assert n.prefixlen>0
+if sys.argv[2] != "public":
+    n=ipaddress.ip_network(sys.argv[2],strict=False)
+    assert n.prefixlen>0
 PY
 [[ ! -e /etc/omnix-gostream ]] || { echo "Already installed; do not overwrite credentials"; exit 1; }
 [[ ! -e /etc/nginx ]] && ! command -v nginx >/dev/null || { echo "Existing nginx detected; manual integration required"; exit 1; }
@@ -82,8 +83,14 @@ OnUnitActiveSec=30s
 [Install]
 WantedBy=timers.target
 UNIT
+ACCESS=""
+if [[ "$ALLOW" != public ]]; then
+    ACCESS=$(printf "allow 127.0.0.1;\n    allow %s;\n    deny all;" "$ALLOW")
+fi
 cat >/etc/nginx/conf.d/omnix-gostream.conf <<EOF
-limit_req_zone \$binary_remote_addr zone=gostream_limit:10m rate=5r/s;
+limit_req_zone \$binary_remote_addr zone=gostream_limit:10m rate=12r/m;
+limit_req_zone \$server_name zone=gostream_global:1m rate=2r/s;
+limit_conn_zone \$binary_remote_addr zone=gostream_conn:10m;
 server {
     listen 443 ssl;
     server_name $DOMAIN;
@@ -91,12 +98,15 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/$DOMAIN/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
     client_max_body_size 16k;
-    allow 127.0.0.1;
-    allow $ALLOW;
-    deny all;
+    $ACCESS
+    add_header Strict-Transport-Security "max-age=86400" always;
     location = / { return 302 /manager/; }
     location /manager/ {
-        limit_req zone=gostream_limit burst=10 nodelay;
+        limit_req zone=gostream_limit burst=5 nodelay;
+        limit_req zone=gostream_global burst=10 nodelay;
+        limit_req_status 429;
+        limit_conn gostream_conn 5;
+        limit_conn_status 429;
         proxy_pass http://127.0.0.1:18080;
         proxy_set_header Host $DOMAIN;
         proxy_set_header Authorization \$http_authorization;
@@ -114,4 +124,4 @@ HOOK
 chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/omnix-gostream-nginx
 systemctl daemon-reload
 systemctl enable --now omnix-gostream.service omnix-gostream-snapshot.timer nginx
-echo "Open https://$DOMAIN/manager/ from $ALLOW (username admin). OME unchanged."
+echo "Open https://$DOMAIN/manager/ (access mode: $ALLOW; username admin). OME unchanged."
