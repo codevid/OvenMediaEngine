@@ -77,4 +77,18 @@ class SecurityTests(unittest.TestCase):
                 app.expert_plan(form,{'sha256':bad})
         with self.assertRaises(ValueError):
             app.expert_plan(dict(form,chunk='nan'),{'sha256':sha})
+    def test_private_ai_config(self):
+        import json
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            cfg={'host':'192.168.1.20','port':11434,'model':'qwen3:8b','mode':'ollama'}
+            with patch.object(app,'ETC',p):
+                (p/'local-ai.json').write_text(json.dumps(cfg))
+                self.assertEqual(app.ai_config(),('192.168.1.20',11434,'qwen3:8b','ollama'))
+                for host in ('8.8.8.8','169.254.169.254','example.org','::1'):
+                    (p/'local-ai.json').write_text(json.dumps(dict(cfg,host=host)))
+                    with self.assertRaises(ValueError): app.ai_config()
+    def test_report_bounds(self):
+        for days in (0,2,91,-1):
+            with self.assertRaises(ValueError): app.report_rows(days)
 if __name__=='__main__': unittest.main()
