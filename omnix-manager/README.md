@@ -59,3 +59,13 @@ Static manual review: fixed localhost API destination, no arbitrary command from
 
 ## Public access for existing installations
 Back up /etc/nginx/conf.d/omnix-gostream.conf, then remove the three allow/deny directives from that file only. Run nginx -t before systemctl reload nginx. To match the new installer, set the rate zone to 12r/m, add a global server-name zone at 2r/s and a connection zone keyed by binary remote address, and use the limits in install.sh. Do not rerun the installer on an installed instance. Optional IP restriction is still supported with a second installer argument. Only TCP 443 needs public access for the manager; the backend and OME management API remain private.
+
+## Recover a password-stage partial installation
+If installation stopped at Password invalid before creating credentials, systemd units or nginx site configuration, update the checkout and run from an interactive SSH terminal:
+
+```bash
+git pull --ff-only origin omnix-gostream-manager-rc1
+bash -n install.sh
+sudo env GOSTREAM_RECOVER_PARTIAL=1 bash install.sh YOUR_DOMAIN
+``
+The recovery mode refuses existing credential files, GoStream units, nginx site configuration, other enabled nginx sites and active nginx. Do not delete existing credentials or sites to bypass these checks. Invalid passwords now prompt again instead of aborting. Recovery does not restart OME. Other partial installation stages still require manual review. No live Ubuntu integration test has been run.
