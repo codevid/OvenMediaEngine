@@ -16,9 +16,10 @@ def docker(*args):
 def digest(data): return hashlib.sha256(data).hexdigest()
 
 def parse(data):
-    if len(data)>1048576 or re.search(br'<!\s*(DOCTYPE|ENTITY)',data,re.I):
+    if len(data)>1048576 or re.search(r'<!\s*(DOCTYPE|ENTITY)',data.decode('utf-8'),re.I):
         raise ValueError('Unsafe XML')
-    root=ET.fromstring(data)
+    root=ET.fromstring(data, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True)))
+    if any('include' in node.attrib for node in root.iter()): raise ValueError('External includes unsupported')
     if root.tag!='Server' or root.get('version')!='8': raise ValueError('Expected schema 8')
     apps=root.findall('./VirtualHosts/VirtualHost/Applications/Application')
     if len(apps)!=1: raise ValueError('RC1 supports exactly one static application')
