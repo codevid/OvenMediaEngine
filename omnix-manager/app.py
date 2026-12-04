@@ -3,7 +3,7 @@ from pathlib import Path
 from flask import Flask, request, abort, render_template_string, Response, jsonify, redirect, session
 from urllib.parse import quote
 from xml.etree import ElementTree as ET
-import datetime, ssl, sqlite3, hashlib, hmac, struct, logging
+import datetime, ssl, sqlite3, hashlib, hmac, struct, logging, csv, io, ipaddress
 from werkzeug.security import check_password_hash
 
 app = Flask(__name__, static_folder=None)
@@ -12,7 +12,7 @@ BASE = Path('/var/lib/omnix-gostream')
 ETC = Path('/etc/omnix-gostream')
 AUTHDB=BASE/'auth'/'sessions.sqlite3'
 app.config.update(SESSION_COOKIE_NAME='gostream_session',SESSION_COOKIE_SECURE=True,SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE='Strict',SESSION_COOKIE_PATH='/manager/',PERMANENT_SESSION_LIFETIME=datetime.timedelta(hours=8))
-# Existing installations must run the RC6 updater before starting this app.
+# Existing installations must run the RC7 updater before starting this app.
 def configure_secret():
     app.secret_key=(ETC/'session.key').read_bytes()
 def db():
@@ -69,7 +69,7 @@ def auth():
         abort(401)
     if request.method not in ('GET','HEAD') and not csrf_valid(): abort(403)
 
-LOGIN = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Omnix GoStream | Sign in</title><style>body{margin:0;background:#eaf3fb;font:15px system-ui;color:#244b70;display:grid;place-items:center;min-height:100vh}main{background:white;width:min(390px,86vw);padding:32px;border-radius:18px;box-shadow:0 12px 50px #326da322}h1{font-size:25px;color:#286ca6}label{display:block;margin:16px 0}input{box-sizing:border-box;width:100%;padding:12px;margin-top:6px;border:1px solid #c3d9ec;border-radius:8px;font:inherit}button{width:100%;background:#337fb8;color:white;border:0;border-radius:8px;padding:13px;font:inherit}small{color:#607c96}</style><main><h1>◈ Omnix GoStream</h1><p>Enterprise Management Console · RC6</p>{% if error %}<p role="alert">{{error}}</p>{% endif %}<form method="post" action="/manager/login"><input type="hidden" name="csrf" value="{{csrf}}"><label>Username<input name="username" autocomplete="username" required maxlength="64"></label><label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="256"></label>{% if mfa %}<label>Authenticator code<input name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required maxlength="6"></label>{% endif %}<button>Sign in</button></form><p><small>Authorized administrators only · HTTPS</small></p></main></html>"""
+LOGIN = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Omnix GoStream | Sign in</title><style>body{margin:0;background:#eaf3fb;font:15px system-ui;color:#244b70;display:grid;place-items:center;min-height:100vh}main{background:white;width:min(390px,86vw);padding:32px;border-radius:18px;box-shadow:0 12px 50px #326da322}h1{font-size:25px;color:#286ca6}label{display:block;margin:16px 0}input{box-sizing:border-box;width:100%;padding:12px;margin-top:6px;border:1px solid #c3d9ec;border-radius:8px;font:inherit}button{width:100%;background:#337fb8;color:white;border:0;border-radius:8px;padding:13px;font:inherit}small{color:#607c96}</style><main><h1>◈ Omnix GoStream</h1><p>Enterprise Management Console · RC7</p>{% if error %}<p role="alert">{{error}}</p>{% endif %}<form method="post" action="/manager/login"><input type="hidden" name="csrf" value="{{csrf}}"><label>Username<input name="username" autocomplete="username" required maxlength="64"></label><label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="256"></label>{% if mfa %}<label>Authenticator code<input name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required maxlength="6"></label>{% endif %}<button>Sign in</button></form><p><small>Authorized administrators only · HTTPS</small></p></main></html>"""
 
 @app.route('/manager/login',methods=['GET','POST'])
 def login():
@@ -155,7 +155,7 @@ def api_get(path='/v1/vhosts'):
     finally: conn.close()
 
 PAGES = {
- 'Overview': [('dashboard','Dashboard'),('monitor','Server Monitor'),('engine','Docker Engine')],
+ 'Overview': [('dashboard','Dashboard'),('monitor','Server Monitor'),('engine','Docker Engine'),('history','Historical Reports')],
  'Streaming': [('hosts','Virtual Hosts'),('apps','Applications'),('streams','Incoming Streams'),('detail','Stream Details'),('player','Playback Links'),('profiles','Encoding Profiles'),('abr','Adaptive Bitrate'),('llhls','LLHLS Settings'),('webrtc','WebRTC Settings'),('rtsp','RTSP Camera Pull'),('srt','SRT Settings'),('recording','Recording'),('targets','Restreaming')],
  'Configuration': [('network','Network & Ports'),('protocols','Protocol Manager'),('capacity','Capacity Planning'),('xml','Configuration Integrity'),('expert','Expert Tuning'),('origin','Origin / Edge')],
  'Administration': [('security','Security'),('ssl','SSL Management'),('backups','Backup & Restore'),('ai','Local AI'),('settings','System Settings')]
@@ -276,6 +276,80 @@ def cert_status():
 def metric_json():
     return jsonify(host_metrics())
 
+ANALYTICS=BASE/'analytics'/'metrics.sqlite3'
+def report_rows(days):
+    if days not in (1,7,30,90): raise ValueError('Invalid period')
+    if not ANALYTICS.is_file(): return []
+    bucket=3600 if days==1 else 86400
+    with sqlite3.connect('file:'+str(ANALYTICS)+'?mode=ro',uri=True,timeout=3) as c:
+        c.row_factory=sqlite3.Row
+        return [dict(row) for row in c.execute('SELECT (ts / ?) * ? AS ts,count(*) AS samples,round(avg(cpu),2) AS cpu,round(max(cpu),2) AS peak_cpu,round(avg(steal),2) AS steal,round(avg(ram),2) AS ram,round(max(disk),2) AS disk,round(avg(rx),2) AS rx,round(avg(tx),2) AS tx FROM samples WHERE ts>=? GROUP BY ts / ? ORDER BY 1 DESC LIMIT 100',(bucket,bucket,int(time.time())-days*86400,bucket))]
+def read_report(days):
+    try: return report_rows(days)
+    except (OSError,sqlite3.Error): return []
+
+@app.get('/manager/report.csv')
+def report_csv():
+    try: days=int(request.args.get('days','7')); rows=report_rows(days)
+    except ValueError: abort(400)
+    except sqlite3.Error: abort(503)
+    out=io.StringIO()
+    cols=['ts','samples','cpu','peak_cpu','steal','ram','disk','rx','tx']
+    writer=csv.DictWriter(out,fieldnames=cols)
+    writer.writeheader()
+    writer.writerows(rows)
+    audit('report_export')
+    return Response(out.getvalue(),mimetype='text/csv',headers={'Content-Disposition':'attachment; filename="gostream-report.csv"'})
+
+def ai_config():
+    cfg=read_json(ETC/'local-ai.json')
+    ip=ipaddress.ip_address(cfg['host'])
+    allowed=(ipaddress.ip_network('10.0.0.0/8'),ipaddress.ip_network('172.16.0.0/12'),ipaddress.ip_network('192.168.0.0/16'),ipaddress.ip_network('127.0.0.0/8'))
+    if ip.version!=4 or not any(ip in n for n in allowed): raise ValueError('Private IPv4 required')
+    port=cfg['port']
+    if type(port)!=int or not 1<=port<=65535: raise ValueError('Invalid port')
+    model=cfg['model']
+    if not isinstance(model,str) or not re.fullmatch(r'[A-Za-z0-9_.:/-]{1,128}',model): raise ValueError('Invalid model')
+    mode=cfg.get('mode','ollama')
+    if mode not in ('ollama','openai'): raise ValueError('Invalid mode')
+    return str(ip),port,model,mode
+
+def ai_analyze():
+    host,port,model,mode=ai_config()
+    rows=report_rows(1)[:24]
+    if not rows: raise ValueError('No telemetry collected')
+    messages=[{'role':'system','content':'Analyze only provided host telemetry. Reply in Thai with evidence, limitations and cautious recommendations. No commands or configuration execution. Distinguish host utilization from OME stream performance.'},{'role':'user','content':json.dumps(rows)}]
+    payload={'model':model,'messages':messages,'stream':False}
+    if mode=='ollama': payload['options']={'num_predict':500}
+    else: payload['max_tokens']=500
+    conn=http.client.HTTPConnection(host,port,timeout=8)
+    try:
+        conn.request('POST','/api/chat' if mode=='ollama' else '/v1/chat/completions',body=json.dumps(payload).encode(),headers={'Content-Type':'application/json'})
+        response=conn.getresponse()
+        if response.status!=200: raise ValueError('AI response failed')
+        raw=response.read(131073)
+        if len(raw)>131072: raise ValueError('Response too large')
+        result=json.loads(raw)
+        answer=result['message']['content'] if mode=='ollama' else result['choices'][0]['message']['content']
+        if not isinstance(answer,str): raise ValueError('Invalid AI response')
+        return answer[:12000]
+    finally: conn.close()
+
+@app.post('/manager/ai/analyze')
+def analyze():
+    # A global cooldown bounds workload across Gunicorn workers.
+    now=int(time.time())
+    with db() as c:
+        c.execute('CREATE TABLE IF NOT EXISTS ai_requests (id INTEGER PRIMARY KEY,ts INTEGER)')
+        c.execute('BEGIN IMMEDIATE')
+        last=c.execute('SELECT ts FROM ai_requests WHERE id=1').fetchone()
+        if last and now-last[0]<60: abort(429)
+        c.execute('INSERT OR REPLACE INTO ai_requests VALUES (1,?)',(now,))
+    try: answer=ai_analyze()
+    except (OSError,ValueError,KeyError,TypeError,IndexError,sqlite3.Error,http.client.HTTPException): answer='AI unavailable or telemetry not ready. Check server-side configuration.'
+    audit('ai_analysis_requested')
+    return render_template_string('<!doctype html><meta charset="utf-8"><title>AI analysis</title><style>body{font:16px system-ui;background:#edf5fc;color:#244b70;padding:30px;max-width:900px;margin:auto}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:white;padding:25px;border-radius:12px}</style><h1>Local AI — advisory only</h1><pre>{{answer}}</pre><a href="/manager/?page=ai">Back to Local AI</a>',answer=answer)
+
 @app.get('/manager/')
 def index():
     page=request.args.get('page','dashboard')
@@ -291,7 +365,13 @@ def index():
     if page=='detail' and all((host,application,stream)):
         try: detail,stats=stream_details(host,application,stream)
         except ValueError: abort(400)
-    return render_template_string(PAGE, page=page, title=labels[page], pages=PAGES, metrics=metrics(), snapshot=snapshot, fields=snapshot.get('llhls',{'segment':3,'chunk':0.5,'count':3}),csrf=session['csrf'],mfa=(ETC/'totp.secret').exists(),inventory=inventory,stream=stream,detail=detail,stats=stats,names=list_names(inventory),host=host,application=application,cert=cert_status() if page=='ssl' else {},origin=(ETC/'origin').read_text().strip())
+    days=7
+    if page=='history':
+        try: days=int(request.args.get('days','7'))
+        except ValueError: abort(400)
+        if days not in (1,7,30,90): abort(400)
+    history=read_report(days) if page=='history' else []
+    return render_template_string(PAGE, history=history, days=days, ai_ready=(ETC/'local-ai.json').is_file(), page=page, title=labels[page], pages=PAGES, metrics=metrics(), snapshot=snapshot, fields=snapshot.get('llhls',{'segment':3,'chunk':0.5,'count':3}),csrf=session['csrf'],mfa=(ETC/'totp.secret').exists(),inventory=inventory,stream=stream,detail=detail,stats=stats,names=list_names(inventory),host=host,application=application,cert=cert_status() if page=='ssl' else {},origin=(ETC/'origin').read_text().strip())
 
 @app.post('/manager/draft')
 def draft():
@@ -310,7 +390,7 @@ def ui_script():
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{title}} | Omnix GoStream</title><style>
 :root{--ink:#173754;--muted:#647e96;--blue:#2875b5;--border:#dce8f3;--bg:#f2f7fc}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px system-ui,sans-serif}a{color:var(--blue);text-decoration:none}header{height:74px;background:#fff;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;padding:0 28px;position:sticky;top:0;z-index:2}.brand{font-size:24px;font-weight:800;letter-spacing:-1px;color:#205d92}.brand span{color:#75b5e3}.sub{font-size:10px;letter-spacing:1.3px;color:var(--muted)}.shell{display:grid;grid-template-columns:244px minmax(0,1fr);min-height:calc(100vh - 74px)}aside{background:#e8f1fa;border-right:1px solid var(--border);padding:18px 12px}aside h4{font-size:10px;text-transform:uppercase;letter-spacing:1.5px;color:#718da6;margin:21px 12px 8px}aside a{display:block;padding:10px 13px;border-radius:8px;color:#365a79;margin:2px 0}aside a.active,aside a:hover{background:#cce3f8;color:#185c93;font-weight:700}main{padding:28px;max-width:1500px;width:100%;margin:0 auto}h1{font-size:30px;letter-spacing:-.8px;margin:6px 0}h2{font-size:17px;margin:0 0 16px}p{line-height:1.65}.muted,small{color:var(--muted)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px;margin:24px 0}.tile,.panel{background:white;border:1px solid var(--border);border-radius:14px;padding:22px;box-shadow:0 3px 12px #366b9610}.tile strong{display:block;font-size:28px;color:#276ca4;margin-top:9px;font-variant-numeric:tabular-nums}.panel{margin:18px 0}.pill{display:inline-block;background:#e4f3ec;color:#217957;border-radius:20px;padding:7px 13px;font-size:12px}.notice{background:#edf5fd;border-left:3px solid #79aed9;padding:14px;border-radius:6px;line-height:1.6}table{border-collapse:collapse;width:100%}td,th{padding:13px 8px;text-align:left;border-bottom:1px solid #e7eef5;overflow-wrap:anywhere}th{color:var(--muted);font-size:12px}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px monospace;background:#f3f7fc;padding:14px;border-radius:8px}label{display:block;margin:12px 0;color:#365b7c}input,select{display:block;width:100%;max-width:480px;padding:11px;margin-top:6px;border:1px solid #b9d0e5;border-radius:8px;background:#fbfdff;font:inherit;color:var(--ink)}button,.button{display:inline-block;border:0;border-radius:8px;padding:11px 17px;background:#307bb6;color:white;font:inherit;cursor:pointer}.cores{display:grid;grid-template-columns:repeat(auto-fit,minmax(68px,1fr));gap:8px}.core{background:#e7f1fa;border-radius:6px;padding:10px;text-align:center;font-size:12px}.core b{display:block;margin-top:5px}.meter{height:8px;background:#dceaf6;border-radius:10px;overflow:hidden;margin-top:6px}.meter i{display:block;height:100%;background:#6ca9d8}.split{display:grid;grid-template-columns:1fr 1fr;gap:16px}.split .panel{margin:0}footer{color:var(--muted);font-size:12px;margin:28px 0} @media(max-width:800px){.shell{grid-template-columns:1fr}aside{display:flex;overflow:auto;gap:6px;padding:8px}aside h4{display:none}aside a{white-space:nowrap}main{padding:16px}.split{grid-template-columns:1fr}header{padding:0 15px}.brand{font-size:20px}}
-</style></head><body><header><div><div class="brand">◈ Omnix <span>GoStream</span></div><div class="sub">STREAMING ENGINE MANAGER</div></div><div><span class="pill">Administrator</span> <small>RC6</small><form action="/manager/logout" method="post" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><button style="padding:7px 12px;margin-left:8px">Sign out</button></form></div></header><div class="shell"><aside>{% for group,items in pages.items() %}<h4>{{group}}</h4>{% for key,label in items %}<a class="{{'active' if page==key else ''}}" href="/manager/?page={{key}}">{{label}}</a>{% endfor %}{% endfor %}</aside><main><small>Management Console / {{title}}</small><h1>{{title}}</h1><p class="muted">Engine management · {{origin}} · OME compatibility 0.20.0</p>
+</style></head><body><header><div><div class="brand">◈ Omnix <span>GoStream</span></div><div class="sub">STREAMING ENGINE MANAGER</div></div><div><span class="pill">Administrator</span> <small>RC7</small><form action="/manager/logout" method="post" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><button style="padding:7px 12px;margin-left:8px">Sign out</button></form></div></header><div class="shell"><aside>{% for group,items in pages.items() %}<h4>{{group}}</h4>{% for key,label in items %}<a class="{{'active' if page==key else ''}}" href="/manager/?page={{key}}">{{label}}</a>{% endfor %}{% endfor %}</aside><main><small>Management Console / {{title}}</small><h1>{{title}}</h1><p class="muted">Engine management · {{origin}} · OME compatibility 0.20.0</p>
 {% if page in ('dashboard','monitor') %}
 <div class="grid">{% for k,v in metrics.items() %}<div class="tile"><small>{{k}}</small><strong>{{v}}</strong></div>{% endfor %}</div>
 <div class="split"><div class="panel"><h2>Engine status</h2><p><span class="pill">{{'Running (snapshot)' if snapshot.get('running') else 'Unknown / stopped'}}</span></p><p>Network: {{snapshot.get('network','Unknown')}}</p><p>Restart count: {{snapshot.get('restart_count','Unknown')}}</p><small>Snapshot refreshed by systemd timer</small></div><div class="panel"><h2>Streaming configuration</h2><table>{% for k,v in fields.items() %}<tr><td>{{k}}</td><td>{{v}}</td></tr>{% endfor %}</table><p><a href="/manager/?page=llhls">Configure LLHLS</a></p></div></div>
@@ -318,7 +398,7 @@ PAGE = r"""<!doctype html>
 {% elif page=='expert' %}<div class="panel"><h2>Expert configuration workspace</h2><p class="notice">Edit bounded LLHLS settings and download a hash-bound maintenance draft. No engine restart is triggered by the browser.</p><form action="/manager/expert-plan" method="post"><input type="hidden" name="csrf" value="{{csrf}}">{% for k,v in fields.items() %}<label>{{k}}<input required name="{{k}}" type="number" step="{{'0.1' if k=='chunk' else '1'}}" value="{{v}}"></label>{% endfor %}<button>Export maintenance draft</button></form></div><div class="panel"><h2>CPU and worker policy</h2><table><tr><td>Logical CPU</td><td>{{metrics.get('CPU logical')}}</td></tr><tr><td>Worker count</td><td>Engine defaults — not changed</td></tr><tr><td>GPU acceleration</td><td>Not verified</td></tr></table><p><a href="/manager/?page=monitor">Inspect live CPU and network</a></p><p>Benchmark worker counts and transcoding in staging before applying. No automatic tuning.</p></div>
 {% elif page=='webrtc' %}<div class="panel"><h2>WebRTC deployment baseline</h2><table><tr><td>Signaling TCP</td><td>3333</td></tr><tr><td>TLS TCP</td><td>3334</td></tr><tr><td>ICE UDP</td><td>10000–10010</td></tr></table><p class="notice">Original discovery values, not a live XML read. Verify public ICE address and firewall before changing ports.</p><p><a href="/manager/?page=player">Playback URL reference</a></p></div>
 {% elif page=='rtsp' %}<div class="panel"><h2>RTSP source onboarding</h2><p class="notice">This release does not send arbitrary camera URLs to the engine. Configure an approved camera subnet and credentials outside the web console, enable the RTSP pull provider in staging, and verify the API and network policy before activation.</p><table><tr><td>Transport</td><td>RTSP over TCP preferred for initial test</td></tr><tr><td>Credentials</td><td>Do not paste into the public console</td></tr><tr><td>Output</td><td>Verify H.264 and compatible audio</td></tr></table><p><a href="/manager/?page=streams">Inspect active streams</a></p></div>
-{% elif page=='srt' %}<div class="panel"><h2>SRT ingest planning</h2><p class="notice">SRT is not enabled by RC6. The following values are proposed staging parameters, not current configuration.</p><table><tr><td>UDP port</td><td>9999 (verify availability)</td></tr><tr><td>Latency</td><td>Measure RTT and loss before tuning</td></tr><tr><td>Encryption</td><td>Configure a private passphrase on supported endpoints</td></tr></table><p>Confirm OME 0.20.0 provider schema and sender interoperability before enabling.</p></div>
+{% elif page=='srt' %}<div class="panel"><h2>SRT ingest planning</h2><p class="notice">SRT is not enabled by RC7. The following values are proposed staging parameters, not current configuration.</p><table><tr><td>UDP port</td><td>9999 (verify availability)</td></tr><tr><td>Latency</td><td>Measure RTT and loss before tuning</td></tr><tr><td>Encryption</td><td>Configure a private passphrase on supported endpoints</td></tr></table><p>Confirm OME 0.20.0 provider schema and sender interoperability before enabling.</p></div>
 {% elif page=='origin' %}<div class="panel"><h2>Origin / Edge topology</h2><table><tr><td>Current server type (snapshot)</td><td>{{snapshot.get('server_type','Unknown')}}</td></tr><tr><td>Edge nodes</td><td>Not discovered</td></tr></table><p class="notice">This release does not provision edge nodes. Establish private origin-to-edge connectivity and validate OVT configuration before scaling.</p><p><a href="/manager/?page=capacity">Estimate egress bandwidth</a></p></div>
 {% elif page=='engine' or page=='xml' %}<div class="panel"><h2>Verified configuration snapshot</h2><pre>{{snapshot|tojson(indent=2)}}</pre><p>Read-only snapshot. No raw secrets or Docker socket exposed.</p><p>Check freshness against the server file before applying a draft.</p><pre>sudo sha256sum /opt/ovenmediaengine/conf/Server.xml</pre><p><a href="/manager/?page=expert">Expert configuration workspace</a></p></div>
 {% elif page in ('hosts','apps','streams') %}<div class="panel"><h2>OME REST inventory</h2>{% if inventory is string %}<div class="notice">{{inventory}} — API must be enabled and isolated by an administrator. No simulated data.</div>{% else %}<table><tr><th>Name</th><th>Action</th></tr>{% for name in names %}<tr><td>{{name}}</td><td>{% if not host %}<a href="/manager/?page=apps&host={{name|urlencode}}">Applications</a>{% elif not application %}<a href="/manager/?page=streams&host={{host|urlencode}}&app={{name|urlencode}}">Streams</a>{% else %}<a href="/manager/?page=detail&host={{host|urlencode}}&app={{application|urlencode}}&stream={{name|urlencode}}">Inspect stream</a>{% endif %}</td></tr>{% else %}<tr><td colspan="2">No inventory returned</td></tr>{% endfor %}</table>{% endif %}<p><a href="/manager/?page=hosts">Browse from virtual hosts</a></p></div>
@@ -326,17 +406,19 @@ PAGE = r"""<!doctype html>
 {{origin}}:3334/{{application}}/{{stream}}/llhls.m3u8</pre><small>Verify virtual-host domain and actual output stream name before use. Connection counts are sessions, not unique viewers.</small>{% else %}<p class="notice">Select an existing stream from inventory. Data unavailable if API is offline or stream ended.</p>{% endif %}<p><a href="/manager/?page=hosts">Browse streams</a></p></div>
 {% elif page in ('profiles','abr') %}<div class="panel"><h2>Media Profile Studio</h2><p class="notice">Generate a standalone OutputProfile XML candidate for staging. The current passthrough profile is not modified. The additional output uses a suffix to avoid replacing the existing stream.</p><form action="/manager/media-profile" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><label>Encoding ladder<select name="preset"><option value="mobile">Mobile · 360p / 480p</option><option value="balanced" selected>Balanced · 480p / 720p</option><option value="hd">HD · 480p / 720p / 1080p</option></select></label><label>Frame rate<select name="fps"><option>25</option><option selected>30</option></select></label><button>Download OutputProfile XML</button></form></div><div class="panel"><h2>Software encoding ladder</h2><table><tr><th>Resolution</th><th>Video bitrate</th></tr><tr><td>360p</td><td>600 kbps</td></tr><tr><td>480p</td><td>1 Mbps</td></tr><tr><td>720p</td><td>2.5 Mbps</td></tr><tr><td>1080p</td><td>4.5 Mbps</td></tr></table><p>Separate AAC and Opus audio tracks for LLHLS and WebRTC playlists. Test source aspect ratio, keyframe alignment and CPU capacity in staging before applying.</p></div>
 {% elif page=='recording' %}<div class="panel"><h2>Recording readiness</h2><p class="notice">Recording is not enabled by this release. The original container has no verified persistent recording mount. Enable FILE publisher and persistent storage in a separate maintenance operation.</p><table><tr><td>Host disk available GiB</td><td>{{metrics.get('Disk free GiB')}}</td></tr><tr><td>Codec target</td><td>H.264 / AAC</td></tr><tr><td>Storage retention</td><td>Not configured</td></tr></table><p><a href="/manager/?page=profiles">Prepare compatible encoding profile</a></p></div><div class="panel"><h2>Recording storage estimator</h2><label>Combined bitrate (Mbps)<input id="record-rate" type="number" min="0.1" step="0.1" value="4.128"></label><label>Recording hours per day<input id="record-hours" type="number" min="0" max="24" value="8"></label><label>Days<input id="record-days" type="number" min="1" value="30"></label><label>Concurrent recordings<input id="record-count" type="number" min="1" value="1"></label><p>Estimated media size: <strong id="record-estimate">—</strong> GB (decimal; excludes overhead)</p></div><script src="/manager/ui.js" defer></script>
-{% elif page=='targets' %}<div class="panel"><h2>Push Publishing readiness</h2><p class="notice">RTMP / SRT push destinations are not executed by RC6. A verified destination allowlist, egress policy and Push publisher configuration are required before enabling live restreaming.</p><table><tr><td>RTMP</td><td>H.264 + AAC</td></tr><tr><td>SRT</td><td>Validate target receiver and stream format</td></tr></table><p><a href="/manager/?page=streams">Inspect source streams</a></p></div>
+{% elif page=='targets' %}<div class="panel"><h2>Push Publishing readiness</h2><p class="notice">RTMP / SRT push destinations are not executed by RC7. A verified destination allowlist, egress policy and Push publisher configuration are required before enabling live restreaming.</p><table><tr><td>RTMP</td><td>H.264 + AAC</td></tr><tr><td>SRT</td><td>Validate target receiver and stream format</td></tr></table><p><a href="/manager/?page=streams">Inspect source streams</a></p></div>
 {% elif page=='llhls' %}<div class="panel"><h2>LLHLS Configuration</h2><div class="notice">Download a validated draft; root operator applies during maintenance. No browser-triggered restart.</div><form action="/manager/draft" method="post"><input type="hidden" name="csrf" value="{{csrf}}">{% for k,v in fields.items() %}<label>{{k}}<input required name="{{k}}" type="number" step="{{'0.1' if k=='chunk' else '1'}}" value="{{v}}"></label>{% endfor %}<button>Download configuration draft</button></form></div>
 {% elif page=='ssl' %}<div class="panel"><h2>Live HTTPS certificate</h2><pre>{{cert|tojson(indent=2)}}</pre><p>Certificate renewal remains managed by Certbot. Port 80 remains free for standalone renewal.</p></div>
 {% elif page=='capacity' %}<div class="panel"><h2>Bandwidth calculator</h2><label>Available bandwidth (Mbps)<input id="bw" type="number" min="1" value="1000"></label><label>Average bitrate per viewer (Mbps)<input id="br" type="number" min="0.1" step="0.1" value="2.5"></label><label>Usable fraction (%)<input id="fraction" type="number" min="1" max="100" value="70"></label><p>Estimated viewers: <strong id="estimate">—</strong></p><small>Bandwidth-only estimate; not a validated OME capacity.</small></div><script src="/manager/ui.js" defer></script>
 {% elif page=='network' or page=='protocols' %}<div class="panel"><h2>Deployment baseline</h2><table><tr><th>Protocol</th><th>Port</th></tr>{% for a,b in [('RTMP','1935 TCP'),('WebRTC / LLHLS','3333 / 3334 TCP'),('ICE','10000–10010 UDP'),('Manager HTTPS','443 TCP'),('Private backend','18080 TCP')] %}<tr><td>{{a}}</td><td>{{b}}</td></tr>{% endfor %}</table><small>Original discovery baseline, not a live socket scan. Configuration changes require maintenance.</small></div>
+{% elif page=='history' %}<div class="panel"><h2>Historical host telemetry</h2><p>One-second samples collected approximately every minute. Hourly buckets for 1 day, UTC daily buckets for longer periods. Not continuous utilization or viewer statistics.</p><p>{% for d in [1,7,30,90] %}<a class="button" href="/manager/?page=history&days={{d}}">{{d}} days</a> {% endfor %}</p><p><a href="/manager/report.csv?days={{days}}">Export CSV</a></p><div style="overflow:auto"><table><tr><th>UTC bucket (epoch)</th><th>Samples</th><th>Avg CPU %</th><th>Peak sampled CPU %</th><th>Steal %</th><th>RAM %</th><th>Disk %</th><th>RX Mbps</th><th>TX Mbps</th></tr>{% for row in history %}<tr>{% for key in ['ts','samples','cpu','peak_cpu','steal','ram','disk','rx','tx'] %}<td>{{row[key] if row[key] is not none else '—'}}</td>{% endfor %}</tr>{% else %}<tr><td colspan="9">Awaiting collector data or database unavailable</td></tr>{% endfor %}</table></div></div>
+{% elif page=='ai' %}<div class="panel"><h2>Local AI Performance Advisor</h2><p class="notice">Advisory only. Sends aggregated numeric host telemetry for the last 24 hours to a root-configured private IPv4 endpoint. No logs, credentials, stream URLs or shell execution.</p><p>Configuration: {{'Present — verify connectivity' if ai_ready else 'Not configured'}}</p><form method="post" action="/manager/ai/analyze"><input type="hidden" name="csrf" value="{{csrf}}"><button {{'disabled' if not ai_ready else ''}}>Analyze performance in Thai</button></form><p>AI output may be inaccurate. Validate recommendations independently.</p></div>
 {% elif page=='security' %}<div class="panel"><h2>Management security</h2><table><tr><td>Authentication</td><td>Secure session over TLS</td></tr><tr><td>Public access</td><td>Configured by nginx</td></tr><tr><td>CSRF</td><td>Origin and token validation</td></tr><tr><td>Root operations</td><td>CLI only</td></tr><tr><td>TOTP MFA</td><td>{{'Enabled' if mfa else 'Not enrolled'}}</td></tr><tr><td>Multi-user RBAC</td><td>Not implemented</td></tr></table></div>
 {% elif page=='backups' %}<div class="panel"><h2>Configuration backup workflow</h2><p>Root-only backup and rollback via control.py. Backups remain outside the web service.</p><pre>sudo ls -lht /var/backups/omnix-gostream/</pre><p>See README for recovery procedure.</p></div>
 {% elif page=='player' %}<div class="panel"><h2>Playback URL reference</h2><p>Replace APP and STREAM with actual application and stream names. These are examples, not validated live endpoints.</p><pre>{{origin.replace('https://','wss://')}}:3334/APP/STREAM
-{{origin}}:3334/APP/STREAM/llhls.m3u8</pre><small>Embedded player is not implemented in RC6.</small></div>
+{{origin}}:3334/APP/STREAM/llhls.m3u8</pre><small>Embedded player is not implemented in RC7.</small></div>
 {% else %}<div class="panel"><h2>{{title}}</h2><div class="notice">This module is reserved for a later release. No simulated controls or unsupported server changes are exposed.</div></div>{% endif %}
-<footer>OMNIX GOSTREAM · RC6 · Self-hosted management plane</footer></main></div></body></html>"""
+<footer>OMNIX GOSTREAM · RC7 · Self-hosted management plane</footer></main></div></body></html>"""
 JS = r"""(()=>{
 const by=id=>document.getElementById(id);
 if(by('estimate')){
