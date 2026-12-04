@@ -56,4 +56,13 @@ class SecurityTests(unittest.TestCase):
             self.assertIn(rendition.findtext('Audio'),names)
         for preset,fps in [('invalid',30),('mobile',999),('../x',25)]:
             with self.assertRaises(ValueError): app.media_profile(preset,fps)
+    def test_expert_plan(self):
+        form={'segment':'3','chunk':'0.5','count':'3'}
+        sha='a'*64
+        self.assertEqual(app.expert_plan(form,{'sha256':sha}),{'segment':3,'chunk':0.5,'count':3,'sha256':sha})
+        for bad in ('','../etc/passwd','g'*64,123):
+            with self.assertRaises(ValueError):
+                app.expert_plan(form,{'sha256':bad})
+        with self.assertRaises(ValueError):
+            app.expert_plan(dict(form,chunk='nan'),{'sha256':sha})
 if __name__=='__main__': unittest.main()
