@@ -96,4 +96,15 @@ class SecurityTests(unittest.TestCase):
     def test_report_bounds(self):
         for days in (0,2,91,-1):
             with self.assertRaises(ValueError): app.report_rows(days)
+    def test_record_policy(self):
+        with patch.object(app,'operations_policy',return_value={'enabled':True,'host':'default','application':'app','recording':True}):
+            self.assertTrue(app.allowed_operation('default','app','recording'))
+            self.assertFalse(app.allowed_operation('default','other','recording'))
+            self.assertFalse(app.allowed_operation('default','app','push'))
+        with patch.object(app,'operations_policy',return_value={}):
+            self.assertFalse(app.allowed_operation('default','app','recording'))
+    def test_record_filter(self):
+        rid='omx-'+'a'*32
+        self.assertEqual(app.recording_rows([{'id':rid,'stream':{'name':'live'},'state':'recording','filePath':'secret'},{'id':'external'}]),[{'id':rid,'stream':'live','state':'recording'}])
+        self.assertEqual(app.recording_rows({'id':rid}),[])
 if __name__=='__main__': unittest.main()
