@@ -14,10 +14,10 @@ sudo apt-get install -y python3-flask
 python3 -m unittest -v test_security
 bash -n install.sh
 python3 -m py_compile app.py control.py
-sudo bash install.sh YOUR_DOMAIN YOUR_ADMIN_PUBLIC_IP/32
+sudo bash install.sh YOUR_DOMAIN
 ```
 
-Open https://YOUR_DOMAIN/manager/ from the allowed address, login admin with the password entered at installation. Use a long unique password. Do not enable the API publicly; optional read-only discovery client uses 127.0.0.1:8081 and /etc/omnix-gostream/api.token (root:gostream 0640). API activation is outside RC1.
+Open https://YOUR_DOMAIN/manager/ from any IP address, login admin with the password entered at installation. Use a long unique password. Do not enable the API publicly; optional read-only discovery client uses 127.0.0.1:8081 and /etc/omnix-gostream/api.token (root:gostream 0640). API activation is outside RC1.
 
 ## Verify
 ```bash
@@ -28,7 +28,7 @@ sudo docker ps
 sudo journalctl -u omnix-gostream -n 50 --no-pager
 sudo certbot renew --dry-run
 ```
-Confirm existing RTMP and WebRTC/LLHLS playback separately. Check external access is denied for management from unauthorized addresses. No automated load test.
+Confirm existing RTMP and WebRTC/LLHLS playback separately. Check unauthenticated external requests return 401 and valid credentials work; rate-limited requests return 429. No automated load test.
 
 ## Maintenance
 Download a validated JSON draft from the UI, transfer securely to the server, inspect its values, then in an approved maintenance window:
@@ -55,4 +55,7 @@ sudo systemctl reload nginx
 If nginx has no other sites, stop and disable it instead. Retain backups and credentials until no longer required. This does not revert deliberately applied OME settings.
 
 ## Security review and limits
-Static manual review: fixed localhost API destination, no arbitrary command from HTTP, no Docker socket, non-root web process, nginx IP allowlist, Basic auth over HTTPS, PBKDF2 password hash, Origin and CSRF validation, HTML escaping, XML DTD/entity rejection, bounded draft values, stale-draft check, root-only maintenance, backups. No actual server execution, dependency CVE scan, penetration test, media integration or load test performed. Regression suite supplied but not executed in the publishing environment. HTTP Basic does not provide MFA or application logout; close browser session and use private/VPN access. Root installer is not transactional; partial installs require manual cleanup. Do not expose to the public without additional controls. Root snapshot service reads only selected config values and container metadata. Upgrade and test OS dependencies separately.
+Static manual review: fixed localhost API destination, no arbitrary command from HTTP, no Docker socket, non-root web process, optional nginx IP allowlist, public HTTPS by default, per-IP and global throttling, Basic auth over HTTPS, PBKDF2 password hash, Origin and CSRF validation, HTML escaping, XML DTD/entity rejection, bounded draft values, stale-draft check, root-only maintenance, backups. No actual server execution, dependency CVE scan, penetration test, media integration or load test performed. Regression suite supplied but not executed in the publishing environment. HTTP Basic does not provide MFA or application logout; close browser session; private/VPN access is still recommended for sensitive deployments. Root installer is not transactional; partial installs require manual cleanup. Public mode increases exposure to password attacks and denial of service; use a unique random password, keep packages patched, monitor logs, and add MFA before production use. Root snapshot service reads only selected config values and container metadata. Upgrade and test OS dependencies separately.
+
+## Public access for existing installations
+Back up /etc/nginx/conf.d/omnix-gostream.conf, then remove the three allow/deny directives from that file only. Run nginx -t before systemctl reload nginx. To match the new installer, set the rate zone to 12r/m, add a global server-name zone at 2r/s and a connection zone keyed by binary remote address, and use the limits in install.sh. Do not rerun the installer on an installed instance. Optional IP restriction is still supported with a second installer argument. Only TCP 443 needs public access for the manager; the backend and OME management API remain private.
