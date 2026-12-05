@@ -219,12 +219,26 @@ class SecurityTests(unittest.TestCase):
                     return client.post('/manager/mfa',base_url=base,headers={'Origin':base},data={'action':name,'password':'test-only-password','csrf':csrf,'otp':otp})
                 self.assertEqual(login().status_code,303)
                 self.assertIn(b'Enroll MFA',client.get('/manager/?page=account',base_url=base).data)
+                self.assertEqual(client.get('/manager/mfa-qr',base_url=base).status_code,404)
                 self.assertEqual(action('begin').status_code,200)
+                qr=client.get('/manager/mfa-qr',base_url=base)
+                self.assertEqual(qr.status_code,200)
+                self.assertEqual(qr.mimetype,'image/png')
+                self.assertTrue(qr.data.startswith(bytes.fromhex('89504e470d0a1a0a')))
+                self.assertEqual(qr.headers['Cache-Control'],'no-store')
+                self.assertEqual(client.get('/manager/mfa-qr',base_url=base,headers={'Sec-Fetch-Site':'cross-site'}).status_code,403)
+                other=app.app.test_client()
+                self.assertEqual(other.get('/manager/mfa-qr',base_url=base).status_code,401)
+                other.get('/manager/login',base_url=base)
+                with other.session_transaction() as sess: other_csrf=sess['csrf']
+                self.assertEqual(other.post('/manager/login',base_url=base,headers={'Origin':base},data={'username':'admin','password':'test-only-password','csrf':other_csrf}).status_code,303)
+                self.assertEqual(other.get('/manager/mfa-qr',base_url=base).status_code,404)
                 with patch.object(app,'totp_match',return_value=123):
                     response=action('confirm','123456')
                 self.assertEqual(response.status_code,200)
                 codes=re.findall(r'[a-f0-9]{32}',response.get_data(as_text=True))
                 self.assertEqual(len(codes),8)
+                self.assertEqual(client.get('/manager/mfa-qr',base_url=base).status_code,401)
                 self.assertEqual(client.get('/manager/metrics',base_url=base).status_code,401)
                 self.assertEqual(login().status_code,401)
                 self.assertEqual(login(codes[0]).status_code,303)
@@ -248,4 +262,20 @@ class SecurityTests(unittest.TestCase):
                 self.assertEqual(app.owner_revision(c),1)
     def test_rc16_malformed_totp_secret(self):
         self.assertIsNone(app.totp_match('invalid!','123456',59))
+    def test_rc16_qr_payload(self):
+        from urllib.parse import urlsplit,parse_qs,unquote
+        secret='A'*32
+        uri=urlsplit(app.mfa_uri('admin',secret))
+        self.assertEqual(uri.scheme,'otpauth')
+        self.assertEqual(uri.netloc,'totp')
+        self.assertEqual(unquote(uri.path),'/Omnix GoStream:admin')
+        self.assertEqual(parse_qs(uri.query),{'secret':[secret],'issuer':['Omnix GoStream'],'algorithm':['SHA1'],'digits':['6'],'period':['30']})
+        for username,key in (('../admin',secret),('admin','invalid!')):
+            with self.assertRaises(ValueError): app.mfa_uri(username,key)
+        from PIL import Image
+        import io
+        with Image.open(io.BytesIO(app.mfa_png('admin',secret))) as im:
+            self.assertEqual(im.format,'PNG')
+            self.assertEqual(im.width,im.height)
+            im.verify()
 if __name__=='__main__': unittest.main()
