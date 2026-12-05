@@ -158,4 +158,47 @@ class SecurityTests(unittest.TestCase):
             self.assertTrue(app.route_allowed(role,'/manager/revoke-sessions'))
         for role in ('admin','operator','viewer'):
             self.assertFalse(app.route_allowed(role,'/manager/brand-upload'))
+    def test_rc16_mfa_replay(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(app,'AUTHDB',Path(d)/'auth.sqlite3'):
+            secret='GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
+            recovery='a'*32
+            with app.db() as c:
+                app.mfa_tables(c)
+                c.execute('INSERT INTO user_mfa VALUES (?,?,?)',('viewer01',secret,0))
+                c.execute('INSERT INTO recovery_codes VALUES (?,?)',('viewer01',app.digest_session(recovery)))
+                with patch.object(app,'totp_match',return_value=1):
+                    self.assertTrue(app.consume_user_mfa(c,'viewer01',secret,0,'287082'))
+                    self.assertFalse(app.consume_user_mfa(c,'viewer01',secret,0,'287082'))
+                self.assertFalse(app.consume_user_mfa(c,'other',secret,1,recovery))
+                self.assertTrue(app.consume_user_mfa(c,'viewer01',secret,1,recovery))
+                self.assertFalse(app.consume_user_mfa(c,'viewer01',secret,1,recovery))
+    def test_rc16_login_mfa_required(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            ph=generate_password_hash('test-only-password')
+            (p/'password.hash').write_text(ph)
+            (p/'origin').write_text('https://example.org')
+            with patch.object(app,'ETC',p),patch.object(app,'AUTHDB',p/'auth.sqlite3'),patch.dict(app.app.config,{'SECRET_KEY':b'test-key-only'}):
+                with app.db() as c:
+                    app.account_tables(c);app.mfa_tables(c)
+                    c.execute('INSERT INTO accounts VALUES (?,?,?,?,?)',('viewer01',ph,'viewer',1,1))
+                    c.execute('INSERT INTO user_mfa VALUES (?,?,?)',('viewer01','GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ',0))
+                    c.execute('INSERT INTO recovery_codes VALUES (?,?)',('viewer01',app.digest_session('b'*32)))
+                client=app.app.test_client()
+                base='https://example.org'
+                self.assertEqual(client.get('/manager/login',base_url=base).status_code,200)
+                with client.session_transaction() as sess: csrf=sess['csrf']
+                data={'username':'viewer01','password':'test-only-password','csrf':csrf}
+                self.assertEqual(client.post('/manager/login',base_url=base,headers={'Origin':base},data=data).status_code,401)
+                self.assertEqual(client.post('/manager/login',base_url=base,headers={'Origin':base},data=dict(data,otp='b'*32)).status_code,303)
+                with client.session_transaction() as sess: csrf=sess['csrf']
+                self.assertEqual(client.post('/manager/logout',base_url=base,headers={'Origin':base},data={'csrf':csrf}).status_code,303)
+                client.get('/manager/login',base_url=base)
+                with client.session_transaction() as sess: csrf=sess['csrf']
+                self.assertEqual(client.post('/manager/login',base_url=base,headers={'Origin':base},data=dict(data,csrf=csrf,otp='b'*32)).status_code,401)
+    def test_rc16_session_permissions(self):
+        for role in ('owner','admin','operator','viewer'):
+            self.assertTrue(app.route_allowed(role,'/manager/mfa'))
+            self.assertTrue(app.route_allowed(role,'/manager/session-revoke'))
+        self.assertFalse(app.route_allowed('unknown','/manager/mfa'))
 if __name__=='__main__': unittest.main()
