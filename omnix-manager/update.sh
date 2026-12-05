@@ -11,9 +11,19 @@ systemctl is-active --quiet omnix-gostream
 systemctl is-active --quiet omnix-gostream-analytics.timer
 [[ -f /etc/systemd/system/omnix-gostream.service.d/60-rc6-auth.conf ]]
 nginx -t
-/usr/bin/python3 -m py_compile app.py control.py collect.py enable-api.py maintenance.py
+/usr/bin/python3 -m py_compile app.py control.py collect.py enable-api.py maintenance.py verify-engine.py
 /usr/bin/python3 -m unittest -v test_security
 /usr/bin/python3 maintenance.py preflight
+/usr/bin/python3 verify-engine.py
+runuser -u gostream -- test -r /etc/omnix-gostream/api.token
+runuser -u gostream -- test -r /etc/omnix-gostream/operations.json
+/usr/bin/python3 - <<'PY'
+import app
+cfg,status=app.load_operations_policy()
+if status!='Enabled':
+    raise SystemExit('Production upgrade refused: '+status)
+print('PASS Operations policy')
+PY
 /usr/bin/python3 maintenance.py backup
 BACKUP=$(mktemp -d /root/gostream-pre-v1.XXXXXXXX)
 cp -a "$DEST/app.py" "$BACKUP/app.py"
@@ -42,4 +52,4 @@ done
 systemctl is-active --quiet omnix-gostream
 systemctl is-active --quiet omnix-gostream-analytics.timer
 trap - ERR
-echo "v1.0 release candidate installed. Validate authenticated UI and media in staging before enabling destructive controls. OME and NGINX untouched."
+echo "Omnix GoStream Manager v1.0.0 installed. Verify actual login, UI and streaming acceptance. OME and NGINX untouched."
