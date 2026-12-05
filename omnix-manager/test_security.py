@@ -201,4 +201,35 @@ class SecurityTests(unittest.TestCase):
             self.assertTrue(app.route_allowed(role,'/manager/mfa'))
             self.assertTrue(app.route_allowed(role,'/manager/session-revoke'))
         self.assertFalse(app.route_allowed('unknown','/manager/mfa'))
+    def test_rc16_owner_web_mfa(self):
+        import re
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            (p/'password.hash').write_text(generate_password_hash('test-only-password'))
+            (p/'origin').write_text('https://example.org')
+            with patch.object(app,'ETC',p),patch.object(app,'AUTHDB',p/'auth.sqlite3'),patch.dict(app.app.config,{'SECRET_KEY':b'test-key-only'}):
+                client=app.app.test_client()
+                base='https://example.org'
+                def login(otp=''):
+                    client.get('/manager/login',base_url=base)
+                    with client.session_transaction() as sess: csrf=sess['csrf']
+                    return client.post('/manager/login',base_url=base,headers={'Origin':base},data={'username':'admin','password':'test-only-password','csrf':csrf,'otp':otp})
+                def action(name,otp=''):
+                    with client.session_transaction() as sess: csrf=sess['csrf']
+                    return client.post('/manager/mfa',base_url=base,headers={'Origin':base},data={'action':name,'password':'test-only-password','csrf':csrf,'otp':otp})
+                self.assertEqual(login().status_code,303)
+                self.assertIn(b'Enroll MFA',client.get('/manager/?page=account',base_url=base).data)
+                self.assertEqual(action('begin').status_code,200)
+                with patch.object(app,'totp_match',return_value=123):
+                    response=action('confirm','123456')
+                self.assertEqual(response.status_code,200)
+                codes=re.findall(r'[a-f0-9]{32}',response.get_data(as_text=True))
+                self.assertEqual(len(codes),8)
+                self.assertEqual(client.get('/manager/metrics',base_url=base).status_code,401)
+                self.assertEqual(login().status_code,401)
+                self.assertEqual(login(codes[0]).status_code,303)
+                self.assertEqual(action('disable',codes[1]).status_code,303)
+                self.assertEqual(login().status_code,303)
+                (p/'totp.secret').write_text('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ')
+                self.assertEqual(action('begin').status_code,409)
 if __name__=='__main__': unittest.main()
