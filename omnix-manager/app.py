@@ -37,10 +37,14 @@ def route_allowed(role,path):
     return role=='owner' or path in {'admin':admin,'operator':op,'viewer':common}.get(role,set())
 def mfa_tables(c):
     c.execute('CREATE TABLE IF NOT EXISTS owner_revision (id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL)')
-    c.execute('INSERT OR IGNORE INTO owner_revision VALUES (1,0)')
+    # Schema initialization must not open a write transaction before BEGIN IMMEDIATE.
     c.execute('CREATE TABLE IF NOT EXISTS user_mfa (username TEXT PRIMARY KEY,secret TEXT NOT NULL,last_step INTEGER NOT NULL)')
     c.execute('CREATE TABLE IF NOT EXISTS mfa_pending (username TEXT PRIMARY KEY,secret TEXT NOT NULL,expires INTEGER NOT NULL,session_digest TEXT NOT NULL,revision INTEGER NOT NULL)')
     c.execute('CREATE TABLE IF NOT EXISTS recovery_codes (username TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(username,digest))')
+
+def owner_revision(c):
+    row=c.execute('SELECT revision FROM owner_revision WHERE id=1').fetchone()
+    return row[0] if row else 0
 
 def revoke_account(c,username):
     c.execute('DELETE FROM sessions WHERE digest IN (SELECT digest FROM session_accounts WHERE username=?)',(username,))
@@ -94,7 +98,7 @@ def manage_mfa():
         c.execute('INSERT INTO attempts VALUES (?)',(now,))
     with db() as c:
         account_tables(c);mfa_tables(c)
-        row=((ETC/'password.hash').read_text().strip(),c.execute('SELECT revision FROM owner_revision WHERE id=1').fetchone()[0],1) if owner else c.execute('SELECT password,revision,enabled FROM accounts WHERE username=?',(g.username,)).fetchone()
+        row=((ETC/'password.hash').read_text().strip(),owner_revision(c),1) if owner else c.execute('SELECT password,revision,enabled FROM accounts WHERE username=?',(g.username,)).fetchone()
     if not row or row[2]!=1 or not check_password_hash(row[0],password):
         audit('mfa_reauth_failed')
         abort(403)
@@ -103,7 +107,7 @@ def manage_mfa():
         account_tables(c);mfa_tables(c)
         c.execute('BEGIN IMMEDIATE')
         if owner:
-            if (ETC/'totp.secret').exists() or c.execute('SELECT revision FROM owner_revision WHERE id=1').fetchone()[0]!=row[1]: abort(409)
+            if (ETC/'totp.secret').exists() or owner_revision(c)!=row[1]: abort(409)
         elif not c.execute('SELECT 1 FROM accounts WHERE username=? AND enabled=1 AND revision=?',(g.username,row[1])).fetchone(): abort(409)
         if not c.execute('SELECT 1 FROM sessions s JOIN session_accounts a ON a.digest=s.digest WHERE s.digest=? AND s.expires>? AND a.username=? AND a.revision=?',(sd,now,g.username,row[1])).fetchone(): abort(401)
         current=c.execute('SELECT secret,last_step FROM user_mfa WHERE username=?',(g.username,)).fetchone()
@@ -115,9 +119,9 @@ def manage_mfa():
         elif action=='confirm':
             if current: abort(409)
             pending=c.execute('SELECT secret FROM mfa_pending WHERE username=? AND expires>? AND session_digest=? AND revision=?',(g.username,now,sd,row[1])).fetchone()
-            if not pending: abort(409)
-            step=totp_match(pending[0],code)
-            if step is None: abort(403)
+            if not pending: return render_template_string('<!doctype html><meta charset="utf-8"><h1>Enrollment expired or replaced</h1><p>Start enrollment again in My Account.</p><a href="/manager/?page=account">My Account</a>'),409
+            step=totp_match(pending[0],code.strip())
+            if step is None: return render_template_string('<!doctype html><meta charset="utf-8"><h1>Incorrect authenticator code</h1><p>Check the key and automatic time synchronization. Retry before the five-minute enrollment expires.</p><form method="post" action="/manager/mfa"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="action" value="confirm"><label>Current password <input type="password" name="password" required></label><label>New authenticator code <input name="otp" required inputmode="numeric" maxlength="6"></label><button>Retry confirmation</button></form><p><a href="/manager/?page=account">My Account</a></p>',csrf=session['csrf']),403
             codes=[secrets.token_hex(16) for _ in range(8)]
             c.execute('INSERT INTO user_mfa VALUES (?,?,?)',(g.username,pending[0],step))
             c.execute('DELETE FROM recovery_codes WHERE username=?',(g.username,))
@@ -128,7 +132,7 @@ def manage_mfa():
             c.execute('DELETE FROM recovery_codes WHERE username=?',(g.username,))
         if action!='begin':
             c.execute('DELETE FROM mfa_pending WHERE username=?',(g.username,))
-            if owner: c.execute('UPDATE owner_revision SET revision=revision+1 WHERE id=1')
+            if owner: c.execute('INSERT INTO owner_revision VALUES (1,1) ON CONFLICT(id) DO UPDATE SET revision=revision+1')
             else: c.execute('UPDATE accounts SET revision=revision+1 WHERE username=?',(g.username,))
             revoke_account(c,g.username)
     audit('mfa_'+action)
@@ -136,7 +140,7 @@ def manage_mfa():
         return render_template_string('<!doctype html><meta charset="utf-8"><h1>Enroll TOTP</h1><p>Enter this key manually into your authenticator (SHA1, 6 digits, 30 seconds). Expires in five minutes.</p><p><strong>{{secret}}</strong></p><form method="post" action="/manager/mfa"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="action" value="confirm"><label>Current password <input type="password" name="password" required></label><label>Authenticator code <input name="otp" required inputmode="numeric" maxlength="6"></label><button>Confirm enrollment</button></form><p><a href="/manager/?page=account">Cancel</a></p>',secret=secret,csrf=session['csrf'])
     session.clear()
     if action=='confirm':
-        return render_template_string('<!doctype html><meta charset="utf-8"><h1>MFA enabled</h1><p>Save these one-time recovery codes securely offline. They are shown only once. Each code can be used in the login authenticator field.</p><pre>{{codes|join("\\n")}}</pre><a href="/manager/login">Sign in again</a>',codes=codes)
+        return render_template_string('<!doctype html><meta charset="utf-8"><h1>MFA enabled</h1><p>Save these one-time recovery codes securely offline. For TOTP login, wait for a fresh code; the enrollment code has already been consumed. They are shown only once. Each code can be used in the login authenticator field.</p><pre>{{codes|join("\\n")}}</pre><a href="/manager/login">Sign in again</a>',codes=codes)
     return redirect('/manager/login',code=303)
 
 def valid_account(username,password,role):
@@ -347,9 +351,10 @@ def set_language():
     return redirect('/manager/',code=303)
 
 def totp_match(secret, code, now=None):
-    if not re.fullmatch(r'[0-9]{6}',code): return None
+    if not isinstance(code,str) or not re.fullmatch(r'[0-9]{6}',code): return None
     step=int((time.time() if now is None else now)//30)
-    key=base64.b32decode(secret.strip(),casefold=True)
+    try: key=base64.b32decode(secret.strip(),casefold=True)
+    except (ValueError,TypeError): return None
     for n in (step-1,step,step+1):
         mac=hmac.new(key,struct.pack('>Q',n),hashlib.sha1).digest()
         offset=mac[-1]&15
@@ -370,7 +375,7 @@ def authenticated():
         username,revision=row
         if username=='admin':
             mfa_tables(c)
-            if revision!=c.execute('SELECT revision FROM owner_revision WHERE id=1').fetchone()[0]: return False
+            if revision!=owner_revision(c): return False
             role='owner'
         else:
             account=c.execute('SELECT role,enabled,revision FROM accounts WHERE username=?',(username,)).fetchone()
@@ -457,7 +462,7 @@ def login():
         with db() as c:
             mfa_tables(c)
             c.execute('BEGIN IMMEDIATE')
-            revision=c.execute('SELECT revision FROM owner_revision WHERE id=1').fetchone()[0]
+            revision=owner_revision(c)
             row=c.execute('SELECT secret,last_step FROM user_mfa WHERE username=?',(username,)).fetchone()
             if row and mfa: valid=False  # conflicting root and database MFA must be resolved by root
             elif row: valid=consume_user_mfa(c,username,row[0],row[1],request.form.get('otp',''))
@@ -476,7 +481,7 @@ def login():
     with db() as c:
         account_tables(c);mfa_tables(c)
         c.execute('BEGIN IMMEDIATE')
-        if username=='admin' and (revision!=c.execute('SELECT revision FROM owner_revision WHERE id=1').fetchone()[0] or mfa!=(ETC/'totp.secret').exists()): abort(409)
+        if username=='admin' and (revision!=owner_revision(c) or mfa!=(ETC/'totp.secret').exists()): abort(409)
         if username!='admin' and not c.execute('SELECT 1 FROM accounts WHERE username=? AND enabled=1 AND revision=?',(username,revision)).fetchone(): abort(409)
         c.execute('DELETE FROM sessions WHERE expires<=?',(now,))
         c.execute('DELETE FROM session_accounts WHERE digest NOT IN (SELECT digest FROM sessions)')
