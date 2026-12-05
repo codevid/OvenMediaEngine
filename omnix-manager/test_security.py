@@ -444,4 +444,33 @@ class SecurityTests(unittest.TestCase):
             rows,status=app.engine_control_rows()
             self.assertFalse(rows[0]['can_stop'])
             self.assertIn('Read-only',status)
+    def test_usage_dashboard_real_counters(self):
+        cfg={'host':'default','application':'app'}
+        stat={'totalConnections':17,'maxTotalConnections':32,'totalBytesIn':1000000000,'totalBytesOut':3000000000,'connections':{'webrtc':10,'llhls':7},'createdTime':'2026-12-05T00:00:00+00:00','sourceUrl':'secret'}
+        with patch.object(app,'operations_policy',return_value=cfg),patch.object(app,'api_get',side_effect=[['live01','live02'],stat]) as api:
+            data=app.usage_dashboard()
+            self.assertEqual(data['status'],'Available')
+            self.assertEqual(data['stream_count'],2)
+            self.assertEqual(data['counters']['totalConnections'],17)
+            self.assertEqual(data['protocols'][0]['count'],10)
+            self.assertNotIn('secret',str(data))
+            self.assertEqual([c.args[0] for c in api.call_args_list],['/v1/vhosts/default/apps/app/streams','/v1/stats/current/vhosts/default/apps/app'])
+    def test_usage_dashboard_unavailable_not_zero(self):
+        with patch.object(app,'operations_policy',return_value={}),patch.object(app,'api_get',return_value='API unavailable'):
+            data=app.usage_dashboard()
+            self.assertEqual(data['status'],'Unavailable')
+            self.assertIsNone(data['stream_count'])
+            self.assertTrue(all(v is None for v in data['counters'].values()))
+        with patch.object(app,'operations_policy',return_value={}),patch.object(app,'api_get',side_effect=[[],{'totalConnections':0,'maxTotalConnections':True,'totalBytesIn':-1,'totalBytesOut':0}]):
+            data=app.usage_dashboard()
+            self.assertEqual(data['stream_count'],0)
+            self.assertEqual(data['counters']['totalConnections'],0)
+            self.assertIsNone(data['counters']['maxTotalConnections'])
+            self.assertEqual(data['status'],'Partial data')
+    def test_usage_dashboard_inventory_limit(self):
+        with patch.object(app,'operations_policy',return_value={}),patch.object(app,'api_get',side_effect=[['s'+str(n) for n in range(60)],{}]):
+            data=app.usage_dashboard()
+            self.assertEqual(data['stream_count'],60)
+            self.assertEqual(len(data['streams']),50)
+            self.assertEqual(data['omitted'],10)
 if __name__=='__main__': unittest.main()
