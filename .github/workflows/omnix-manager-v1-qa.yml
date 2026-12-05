@@ -12,10 +12,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install distro dependencies
-        run: sudo apt-get update && sudo apt-get install -y python3-flask python3-qrcode python3-pil
+        run: sudo apt-get update && sudo apt-get install -y python3-flask python3-qrcode python3-pil nftables
       - name: Validate syntax and test
         working-directory: omnix-manager
         run: |
           bash -n update.sh
-          /usr/bin/python3 -m py_compile app.py control.py collect.py enable-api.py maintenance.py
+          /usr/bin/python3 -m py_compile app.py control.py collect.py enable-api.py maintenance.py verify-engine.py
           /usr/bin/python3 -m unittest -v test_security
+      - name: Validate actual nftables API guard syntax
+        working-directory: omnix-manager
+        run: |
+          set -o pipefail
+          /usr/bin/python3 -c "import runpy,sys; sys.stdout.buffer.write(runpy.run_path('enable-api.py')['GUARD_RULE'])" | sudo nft -c -f -
