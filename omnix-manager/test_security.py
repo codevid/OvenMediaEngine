@@ -326,4 +326,95 @@ class SecurityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'broken.db';p.write_bytes(b'not a database')
             with self.assertRaises(sqlite3.DatabaseError): maintenance.check_db(p,('sessions',))
+    def test_v1_engine_stop_policy(self):
+        from flask import g
+        from werkzeug.exceptions import Forbidden,BadRequest
+        from unittest.mock import Mock
+        config={'enabled':True,'host':'default','application':'app','terminate':True,'termination_streams':['live01']}
+        with patch.object(app,'operations_policy',return_value=config),patch.object(app,'camera_sources',return_value={}),patch.object(app,'delete_stream_request') as delete:
+            for role in ('admin','operator','viewer'):
+                self.assertFalse(app.route_allowed(role,'/manager/engine-stop'))
+                with app.app.test_request_context('/manager/engine-stop',method='POST'):
+                    g.role=role
+                    with self.assertRaises(Forbidden): app.engine_stop()
+            with app.app.test_request_context('/manager/engine-stop',method='POST',data={'stream':'other','confirm_name':'other','confirm':'yes'}):
+                g.role='owner'
+                with self.assertRaises(Forbidden): app.engine_stop()
+            with app.app.test_request_context('/manager/engine-stop',method='POST',data={'stream':'live01','confirm_name':'wrong','confirm':'yes'}):
+                g.role='owner'
+                with self.assertRaises(BadRequest): app.engine_stop()
+            delete.assert_not_called()
+    def test_v1_engine_stop_approved(self):
+        from flask import g
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            (p/'password.hash').write_text(generate_password_hash('test-only-password'))
+            config={'enabled':True,'host':'default','application':'app','terminate':True,'termination_streams':['live01']}
+            with patch.object(app,'ETC',p),patch.object(app,'AUTHDB',p/'auth.sqlite3'),patch.object(app,'operations_policy',return_value=config),patch.object(app,'camera_sources',return_value={}),patch.object(app,'api_get',return_value=['live01']),patch.object(app,'delete_stream_request',return_value=True) as delete:
+                with app.app.test_request_context('/manager/engine-stop',method='POST',data={'stream':'live01','confirm_name':'live01','confirm':'yes','password':'test-only-password'}):
+                    g.role='owner';g.username='admin'
+                    self.assertEqual(app.engine_stop()[1],200)
+                    delete.assert_called_once_with('default','app','live01')
+    def test_v1_inventory_hierarchy(self):
+        with patch.object(app,'api_get',return_value=['default']):
+            self.assertIsInstance(app.api_inventory('missing','app'),str)
+        with patch.object(app,'api_get',side_effect=[['default'],['app']]):
+            self.assertIsInstance(app.api_inventory('default','missing'),str)
+    def test_v1_all_pages_and_links(self):
+        from flask import g
+        from html.parser import HTMLParser
+        from urllib.parse import urlsplit,parse_qs
+        class Links(HTMLParser):
+            def __init__(self):
+                super().__init__();self.links=[]
+            def handle_starttag(self,tag,attrs):
+                attrs=dict(attrs)
+                if tag=='form':
+                    self.links.append((attrs.get('action',''),attrs.get('method','get').upper()))
+                elif tag in ('a','img','script','link'):
+                    self.links.append((attrs.get('href',attrs.get('src','')),'GET'))
+        pages={k for items in app.PAGES.values() for k,_ in items}
+        adapter=app.app.url_map.bind('example.org')
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            (p/'origin').write_text('https://example.org')
+            with patch.object(app,'ETC',p),patch.object(app,'BASE',p),patch.object(app,'AUTHDB',p/'auth.sqlite3'),patch.object(app,'ANALYTICS',p/'metrics.sqlite3'),patch.object(app,'LIBRARY',p/'published-recordings'),patch.object(app,'api_get',return_value=[]),patch.object(app,'cert_status',return_value={}),patch.object(app,'player_ready',return_value=False),patch.dict(app.app.config,{'SECRET_KEY':b'test-key-only','TESTING':True}):
+                for role in app.ROLES:
+                    def fake_auth():
+                        g.username='admin' if role=='owner' else 'testuser'
+                        g.role=role
+                        return True
+                    with patch.object(app,'authenticated',side_effect=fake_auth):
+                        client=app.app.test_client()
+                        with client.session_transaction() as sess:
+                            sess['csrf']='test-csrf';sess['sid']='a'*43
+                        for lang in ('en','th'):
+                            with client.session_transaction() as sess: sess['lang']=lang
+                            for page in sorted(pages):
+                                with self.subTest(role=role,lang=lang,page=page):
+                                    response=client.get('/manager/?page='+page,base_url='https://example.org')
+                                    if not app.page_allowed(role,page):
+                                        self.assertEqual(response.status_code,403);continue
+                                    self.assertEqual(response.status_code,200)
+                                    parser=Links();parser.feed(response.get_data(as_text=True))
+                                    for link,method in parser.links:
+                                        if not link.startswith('/manager/'): continue
+                                        url=urlsplit(link)
+                                        adapter.match(url.path,method=method)
+                                        if url.path=='/manager/':
+                                            target=parse_qs(url.query).get('page',['dashboard'])[0]
+                                            self.assertIn(target,pages)
+                                            self.assertTrue(app.page_allowed(role,target),(role,page,link))
+                                        elif not url.path.startswith('/manager/brand/'):
+                                            self.assertTrue(app.route_allowed(role,url.path),(role,page,link))
+    def test_v1_telemetry_schema(self):
+        import sqlite3,time
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            with sqlite3.connect(p/'metrics.db') as c:
+                c.execute('CREATE TABLE samples(ts INTEGER)')
+                c.execute('INSERT INTO samples VALUES (?)',(int(time.time()),))
+            with patch.object(app,'BASE',p),patch.object(app,'ETC',p),patch.object(app,'AUTHDB',p/'auth.db'),patch.object(app,'ANALYTICS',p/'metrics.db'),patch.object(app,'api_get',return_value=[]),patch.object(app,'cert_status',return_value={}),patch.object(app,'player_ready',return_value=False):
+                rows=app.readiness_checks()
+                self.assertEqual(next(r['status'] for r in rows if r['name']=='Telemetry freshness'),'PASS')
 if __name__=='__main__': unittest.main()
