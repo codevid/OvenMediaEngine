@@ -144,4 +144,18 @@ class SecurityTests(unittest.TestCase):
         for role in ('owner','admin','operator','viewer'):
             self.assertTrue(app.route_allowed(role,'/manager/player/control.js'))
         self.assertFalse(app.route_allowed('unknown','/manager/player/control.js'))
+    def test_rc14_png(self):
+        import struct,zlib
+        def chunk(tag,data):
+            return struct.pack('>I',len(data))+tag+data+struct.pack('>I',zlib.crc32(tag+data)&0xffffffff)
+        raw=bytes.fromhex('89504e470d0a1a0a')+chunk(b'IHDR',struct.pack('>IIBBBBB',1,1,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(bytes([0,255,0,0])))+chunk(b'IEND',b'')
+        self.assertEqual(app.validate_png(raw,'logo'),raw)
+        for bad in (raw+b'extra',raw[:-1],b'<svg/>',raw[:30]+bytes([0])+raw[31:]):
+            with self.assertRaises(ValueError): app.validate_png(bad,'logo')
+    def test_rc14_account_permissions(self):
+        for role in ('owner','admin','operator','viewer'):
+            self.assertTrue(app.page_allowed(role,'account'))
+            self.assertTrue(app.route_allowed(role,'/manager/revoke-sessions'))
+        for role in ('admin','operator','viewer'):
+            self.assertFalse(app.route_allowed(role,'/manager/brand-upload'))
 if __name__=='__main__': unittest.main()
