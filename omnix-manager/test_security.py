@@ -232,4 +232,20 @@ class SecurityTests(unittest.TestCase):
                 self.assertEqual(login().status_code,303)
                 (p/'totp.secret').write_text('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ')
                 self.assertEqual(action('begin').status_code,409)
+    def test_rc16_mfa_transaction_initialization(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(app,'AUTHDB',Path(d)/'auth.sqlite3'):
+            with app.db() as c:
+                app.account_tables(c)
+                app.mfa_tables(c)
+                self.assertFalse(c.in_transaction)
+                c.execute('BEGIN IMMEDIATE')
+                self.assertEqual(app.owner_revision(c),0)
+                c.execute('INSERT INTO owner_revision VALUES (1,1)')
+            with app.db() as c:
+                app.mfa_tables(c)
+                self.assertFalse(c.in_transaction)
+                c.execute('BEGIN IMMEDIATE')
+                self.assertEqual(app.owner_revision(c),1)
+    def test_rc16_malformed_totp_secret(self):
+        self.assertIsNone(app.totp_match('invalid!','123456',59))
 if __name__=='__main__': unittest.main()
