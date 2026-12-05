@@ -117,4 +117,19 @@ class SecurityTests(unittest.TestCase):
                 app.audit('branding_updated')
                 app.audit('invalid event')
                 self.assertEqual([r['event'] for r in app.audit_rows()],['branding_updated'])
+    def test_rc11_role_permissions(self):
+        for role in ('owner','admin','operator','viewer'):
+            self.assertTrue(app.page_allowed(role,'dashboard'))
+            self.assertTrue(app.route_allowed(role,'/manager/logout'))
+        for role in ('admin','operator','viewer'):
+            self.assertFalse(app.route_allowed(role,'/manager/users'))
+            self.assertFalse(app.page_allowed(role,'users'))
+        self.assertFalse(app.route_allowed('viewer','/manager/record-action'))
+        self.assertFalse(app.route_allowed('operator','/manager/draft'))
+        self.assertTrue(app.route_allowed('operator','/manager/record-action'))
+        self.assertFalse(app.route_allowed('unknown','/manager/'))
+    def test_rc11_account_validation(self):
+        app.valid_account('operator01','a'*16,'operator')
+        for username,password,role in [('admin','a'*16,'viewer'),('test','a'*16,'owner'),('../bad','a'*16,'viewer'),('test','short','admin')]:
+            with self.assertRaises(ValueError): app.valid_account(username,password,role)
 if __name__=='__main__': unittest.main()
