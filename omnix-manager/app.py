@@ -1,7 +1,7 @@
 import os, json, secrets, time, shutil, re, base64, http.client
 from pathlib import Path
 from flask import Flask, request, abort, render_template_string, Response, jsonify, redirect, session, g, has_request_context, send_file
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, urlencode
 from xml.etree import ElementTree as ET
 import datetime, ssl, sqlite3, hashlib, hmac, struct, logging, csv, io, ipaddress
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -31,7 +31,7 @@ ADMIN_PAGES=OP_PAGES|set('llhls webrtc rtsp srt targets network protocols xml ex
 def page_allowed(role,page):
     return role=='owner' or page in {'admin':ADMIN_PAGES,'operator':OP_PAGES,'viewer':VIEW_PAGES}.get(role,set())
 def route_allowed(role,path):
-    common={'/manager/','/manager/metrics','/manager/ui.js','/manager/report.csv','/manager/player/ovenplayer.js','/manager/player/hls.js','/manager/player/control.js','/manager/logout','/manager/language','/manager/password','/manager/revoke-sessions','/manager/mfa','/manager/session-revoke'}
+    common={'/manager/','/manager/metrics','/manager/ui.js','/manager/report.csv','/manager/player/ovenplayer.js','/manager/player/hls.js','/manager/player/control.js','/manager/logout','/manager/language','/manager/password','/manager/revoke-sessions','/manager/mfa','/manager/mfa-qr','/manager/session-revoke'}
     op=common|{'/manager/media-profile','/manager/record-action','/manager/ai/analyze'}
     admin=op|{'/manager/expert-plan','/manager/draft','/manager/audit.csv','/manager/push-action','/manager/camera-start','/manager/recording-download'}
     return role=='owner' or path in {'admin':admin,'operator':op,'viewer':common}.get(role,set())
@@ -81,6 +81,44 @@ def revoke_one_session():
         session.clear()
         return redirect('/manager/login',code=303)
     return redirect('/manager/?page=account',code=303)
+
+def mfa_uri(username,secret):
+    if not re.fullmatch(r'[a-z][a-z0-9_.-]{2,31}',username) or not re.fullmatch(r'[A-Z2-7]{32}',secret):
+        raise ValueError('Invalid enrollment')
+    issuer='Omnix GoStream'
+    return 'otpauth://totp/'+quote(issuer,safe='')+':'+quote(username,safe='')+'?'+urlencode({'secret':secret,'issuer':issuer,'algorithm':'SHA1','digits':'6','period':'30'},quote_via=quote)
+
+def mfa_png(username,secret):
+    import qrcode
+    from qrcode.image.pil import PilImage
+    qr=qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M,box_size=6,border=4)
+    qr.add_data(mfa_uri(username,secret))
+    qr.make(fit=True)
+    out=io.BytesIO()
+    qr.make_image(image_factory=PilImage,fill_color='black',back_color='white').save(out,format='PNG')
+    return out.getvalue()
+
+@app.get('/manager/mfa-qr')
+def enrollment_qr():
+    # Never accept a username or secret from the URL. Only the current valid
+    # session may retrieve its own unexpired, unconfirmed enrollment.
+    if request.headers.get('Sec-Fetch-Site') not in (None,'same-origin','none'): abort(403)
+    if g.username=='admin' and (ETC/'totp.secret').exists(): abort(409)
+    with db() as c:
+        account_tables(c);mfa_tables(c)
+        pending=c.execute("""SELECT p.secret FROM mfa_pending p
+            JOIN session_accounts a ON a.username=p.username AND a.digest=p.session_digest AND a.revision=p.revision
+            JOIN sessions s ON s.digest=a.digest
+            WHERE p.username=? AND p.session_digest=? AND p.expires>? AND s.expires>?
+            AND NOT EXISTS (SELECT 1 FROM user_mfa u WHERE u.username=p.username)""",
+            (g.username,digest_session(session['sid']),int(time.time()),int(time.time()))).fetchone()
+    if not pending: abort(404)
+    try: raw=mfa_png(g.username,pending[0])
+    except (ImportError,ValueError):
+        return Response('QR unavailable; use the manual setup key.',503,mimetype='text/plain')
+    return Response(raw,mimetype='image/png',headers={'Cross-Origin-Resource-Policy':'same-origin','Pragma':'no-cache','Expires':'0'})
+
+MFA_ENROLL="""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Enroll MFA</title><style>body{margin:0;background:#edf5fc;color:#244b70;font:15px system-ui;padding:24px}main{max-width:480px;margin:auto;background:white;padding:28px;border-radius:16px;box-shadow:0 8px 30px #326da322}h1{color:#286ca6;font-size:24px}img{display:block;max-width:100%;height:auto;margin:16px auto;image-rendering:pixelated}code{display:block;overflow-wrap:anywhere;background:#edf5fc;padding:12px;border-radius:8px;user-select:all}label{display:block;margin:15px 0}input{display:block;box-sizing:border-box;width:100%;padding:12px;margin-top:6px;border:1px solid #c3d9ec;border-radius:8px;font:inherit}button{width:100%;padding:12px;background:#337fb8;color:white;border:0;border-radius:8px;font:inherit}a{color:#286ca6}small{color:#607c96}</style></head><body><main><h1>Enroll MFA</h1><p>Scan this QR code with your authenticator app.</p><img src="/manager/mfa-qr" alt="TOTP enrollment QR code"><p><small>If scanning fails, enter this setup key manually. Keep it private.</small></p><code>{{secret}}</code><p>Account: Omnix GoStream:{{username}}<br>SHA1 / 6 digits / 30 seconds</p><p>Enrollment expires in five minutes.</p><form method="post" action="/manager/mfa"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="action" value="confirm"><label>Current password<input type="password" name="password" required autocomplete="current-password"></label><label>Authenticator code<input name="otp" required inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6"></label><button>Confirm enrollment</button></form><p><a href="/manager/?page=account">Return to My Account</a></p></main></body></html>"""
 
 @app.post('/manager/mfa')
 def manage_mfa():
@@ -137,7 +175,7 @@ def manage_mfa():
             revoke_account(c,g.username)
     audit('mfa_'+action)
     if action=='begin':
-        return render_template_string('<!doctype html><meta charset="utf-8"><h1>Enroll TOTP</h1><p>Enter this key manually into your authenticator (SHA1, 6 digits, 30 seconds). Expires in five minutes.</p><p><strong>{{secret}}</strong></p><form method="post" action="/manager/mfa"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="action" value="confirm"><label>Current password <input type="password" name="password" required></label><label>Authenticator code <input name="otp" required inputmode="numeric" maxlength="6"></label><button>Confirm enrollment</button></form><p><a href="/manager/?page=account">Cancel</a></p>',secret=secret,csrf=session['csrf'])
+        return render_template_string(MFA_ENROLL,secret=secret,username=g.username,csrf=session['csrf'])
     session.clear()
     if action=='confirm':
         return render_template_string('<!doctype html><meta charset="utf-8"><h1>MFA enabled</h1><p>Save these one-time recovery codes securely offline. For TOTP login, wait for a fresh code; the enrollment code has already been consumed. They are shown only once. Each code can be used in the login authenticator field.</p><pre>{{codes|join("\\n")}}</pre><a href="/manager/login">Sign in again</a>',codes=codes)
