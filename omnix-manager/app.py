@@ -118,7 +118,7 @@ def brand_asset(kind):
 def validate_png(raw,kind):
     # Small bounded raster only. Reject SVG, executable uploads and malformed chunk boundaries.
     import zlib
-    if kind not in ('logo','favicon') or not 45<=len(raw)<=8192 or raw[:8]!=b'\\x89PNG\\r\\n\\x1a\\n': raise ValueError('PNG required')
+    if kind not in ('logo','favicon') or not 45<=len(raw)<=8192 or raw[:8]!=bytes.fromhex('89504e470d0a1a0a'): raise ValueError('PNG required')
     pos=8; seen=[]; compressed=bytearray(); width=height=0
     while pos<len(raw):
         if pos+12>len(raw): raise ValueError('Truncated PNG')
