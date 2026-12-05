@@ -307,4 +307,23 @@ class SecurityTests(unittest.TestCase):
         for name in ('../secret.mp4','/etc/passwd','test.mp4/other','test.html'):
             self.assertFalse(app.library_name(name))
         self.assertTrue(app.library_name('test-01.mp4'))
+    def test_rc19_sqlite_backup(self):
+        import maintenance,sqlite3
+        with tempfile.TemporaryDirectory() as d:
+            src=Path(d)/'source.db';dst=Path(d)/'backup.db'
+            with sqlite3.connect(src) as c:
+                c.execute('CREATE TABLE sessions (id INTEGER PRIMARY KEY)')
+                c.execute('INSERT INTO sessions VALUES (1)')
+            maintenance.copy_db(src,dst,('sessions',))
+            maintenance.check_db(dst,('sessions',))
+            self.assertEqual(dst.stat().st_mode & 0o777,0o600)
+            self.assertEqual(len(maintenance.sha256(dst)),64)
+            with sqlite3.connect(dst) as c:
+                self.assertEqual(c.execute('SELECT id FROM sessions').fetchall(),[(1,)])
+            with self.assertRaises(ValueError): maintenance.check_db(dst,('nonexistent',))
+    def test_rc19_backup_corruption(self):
+        import maintenance,sqlite3
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'broken.db';p.write_bytes(b'not a database')
+            with self.assertRaises(sqlite3.DatabaseError): maintenance.check_db(p,('sessions',))
 if __name__=='__main__': unittest.main()
