@@ -426,4 +426,22 @@ class SecurityTests(unittest.TestCase):
         with patch.object(app,'operations_policy',return_value=config),patch.object(app,'api_get',return_value=['live01','live02']),patch.object(app,'camera_sources',return_value={}):
             rows,_=app.engine_control_rows()
             self.assertEqual([r['can_stop'] for r in rows],[False,False])
+    def test_v1_policy_errors_fail_closed(self):
+        import json
+        with tempfile.TemporaryDirectory() as d, patch.object(app,'ETC',Path(d)):
+            p=Path(d)/'operations.json'
+            for invalid in ('{"enabled":true,}', '[]', '{"enabled":"true"}', '{"enabled":true,"host":"../x","application":"app"}'):
+                p.write_text(invalid)
+                self.assertEqual(app.operations_policy(),{})
+                self.assertFalse(app.allowed_operation('default','app','terminate'))
+                self.assertNotEqual(app.load_operations_policy()[1],'Enabled')
+            p.write_text(json.dumps({'enabled':True,'host':'default','application':'app','terminate':True,'terminate_all':True}))
+            self.assertEqual(app.load_operations_policy()[1],'Enabled')
+            self.assertTrue(app.allowed_operation('default','app','terminate'))
+    def test_v1_policy_disabled_inventory(self):
+        cfg={'enabled':False,'host':'default','application':'app','terminate':True,'terminate_all':True}
+        with patch.object(app,'operations_policy',return_value=cfg),patch.object(app,'api_get',return_value=['live01']):
+            rows,status=app.engine_control_rows()
+            self.assertFalse(rows[0]['can_stop'])
+            self.assertIn('Read-only',status)
 if __name__=='__main__': unittest.main()
