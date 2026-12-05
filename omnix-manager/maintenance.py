@@ -83,6 +83,52 @@ def verify(directory):
     print('Verified:',directory)
     return manifest
 
+def restore_auth(directory):
+    """Restore only the auth DB; require a stopped manager and explicit CLI approval."""
+    import pwd
+    manifest=verify(directory)
+    source=Path(directory).absolute()/'auth.sqlite3'
+    state=subprocess.run(['systemctl','show','-p','ActiveState','--value','omnix-gostream.service'],capture_output=True,text=True,check=True,timeout=10)
+    if state.stdout.strip()!='inactive':
+        raise ValueError('Stop omnix-gostream.service before restore')
+    if not AUTH.is_file() or AUTH.is_symlink():
+        raise ValueError('Existing authentication database required')
+    # Never remove SQLite journal files automatically. Refuse a potentially
+    # open or unclean database rather than discard recoverable transactions.
+    for suffix in ('-wal','-shm','-journal'):
+        if Path(str(AUTH)+suffix).exists():
+            raise ValueError('SQLite sidecar exists; investigate before restore')
+    prior=backup()
+    account=pwd.getpwnam('gostream')
+    fd,tmp=tempfile.mkstemp(prefix='.restore-',dir=AUTH.parent)
+    os.close(fd)
+    tmp=Path(tmp)
+    try:
+        copy_db(source,tmp,('sessions','accounts'))
+        with closing(sqlite3.connect(str(tmp))) as c:
+            with c:
+                tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if (Path('/etc/omnix-gostream/totp.secret').exists() and 'user_mfa' in tables and c.execute("SELECT 1 FROM user_mfa WHERE username='admin'").fetchone()):
+                    raise ValueError('Conflicting root-managed and database Owner MFA')
+                # Old sessions and previously consumed recovery codes must not
+                # become valid again after a point-in-time restore.
+                for table in ('sessions','session_accounts','mfa_pending','recovery_codes','attempts'):
+                    if table in tables: c.execute('DELETE FROM '+table)
+        check_db(tmp,('sessions','accounts'))
+        os.chown(tmp,account.pw_uid,account.pw_gid)
+        tmp.chmod(0o600)
+        with tmp.open('rb') as f: os.fsync(f.fileno())
+        os.replace(tmp,AUTH)
+        fd=os.open(AUTH.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try: os.fsync(fd)
+        finally: os.close(fd)
+    finally:
+        tmp.unlink(missing_ok=True)
+    print('Authentication DB restored. Manager remains stopped.')
+    print('Pre-restore safety backup:',prior)
+    print('All sessions and recovery codes revoked. TOTP keys are from the selected backup.')
+    print('Verify access using the restored authenticator. Re-enroll MFA to generate new recovery codes.')
+
 def preflight():
     checks=[('Ubuntu 22.04 or 24.04', any(x in Path('/etc/os-release').read_text().splitlines() for x in ('VERSION_ID="22.04"','VERSION_ID="24.04"')) and 'ID=ubuntu' in Path('/etc/os-release').read_text().splitlines())]
     for name,cmd in [('Manager active',['systemctl','is-active','--quiet','omnix-gostream']),('NGINX configuration',['nginx','-t']),('QR dependencies',['/usr/bin/python3','-c','import qrcode; from PIL import Image']),('Engine running',['docker','inspect','-f','{{.State.Running}}','ovenmediaengine'])]:
@@ -105,9 +151,11 @@ def main():
     sub.add_parser('backup')
     sub.add_parser('preflight')
     v=sub.add_parser('verify');v.add_argument('directory')
+    restore=sub.add_parser('restore-auth');restore.add_argument('directory');restore.add_argument('--confirm-invalidate-sessions-and-recovery-codes',action='store_true',required=True)
     args=p.parse_args()
     if args.action=='backup': backup()
     elif args.action=='verify': verify(args.directory)
+    elif args.action=='restore-auth': restore_auth(args.directory)
     elif not preflight(): raise SystemExit(1)
 
 if __name__=='__main__': main()
