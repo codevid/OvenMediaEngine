@@ -23,6 +23,20 @@ def write(path,data,mode=0o600):
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
+GUARD_RULE = b'''table inet omnix_api_guard {
+    chain input {
+        type filter hook input priority -150;
+        policy accept;
+        iifname != "lo" tcp dport 8081 drop;
+    }
+}
+'''
+
+def write_guard_rule():
+    # Check syntax before creating a persistent file, so a failed check can be retried.
+    subprocess.run([NFT,'-c','-f','-'],input=GUARD_RULE,check=True,timeout=15)
+    write(RULE,GUARD_RULE)
+
 def overwrite(data):
     with CONFIG.open('r+b') as f:
         f.seek(0)
@@ -46,7 +60,7 @@ def adopt_existing():
     if run(DOCKER,'inspect','-f','{{.HostConfig.NetworkMode}}','ovenmediaengine')!='host' or run(DOCKER,'inspect','-f','{{.State.Running}}','ovenmediaengine')!='true':
         raise SystemExit('Expected a running host-network OME container')
     raw=CONFIG.read_bytes()
-    if len(raw)>1048576 or re.search(br'<!\\s*(DOCTYPE|ENTITY)',raw,re.I): raise SystemExit('Unsafe XML')
+    if len(raw)>1048576 or re.search(br'<!\s*(DOCTYPE|ENTITY)',raw,re.I): raise SystemExit('Unsafe XML')
     root=ET.fromstring(raw)
     if root.tag!='Server' or root.get('version')!='8' or root.findtext('Bind/Managers/API/Port')!='8081' or root.find('Bind/Managers/API/TLSPort') is not None:
         raise SystemExit('Expected explicit TCP 8081 API without a separate TLS port; review manually')
@@ -58,11 +72,10 @@ def adopt_existing():
     if any(p.is_symlink() for p in (*files,TOKEN)): raise SystemExit('Unexpected symlink')
     exists=[p.exists() for p in files]
     if not any(exists):
-        write(RULE,b'table inet omnix_api_guard { chain input { type filter hook input priority -150; policy accept; iifname != "lo" tcp dport 8081 drop; } }\\n')
-        run(NFT,'-c','-f',str(RULE))
-        write(GUARD,('[Unit]\\nDescription=Omnix private OME API guard\\nBefore=docker.service\\n[Service]\\nType=oneshot\\nRemainAfterExit=yes\\nExecStart='+NFT+' -f '+str(RULE)+'\\n[Install]\\nWantedBy=multi-user.target\\n').encode(),0o644)
+        write_guard_rule()
+        write(GUARD,('[Unit]\nDescription=Omnix private OME API guard\nBefore=docker.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart='+NFT+' -f '+str(RULE)+'\n[Install]\nWantedBy=multi-user.target\n').encode(),0o644)
         DROPIN.parent.mkdir(mode=0o755,parents=True,exist_ok=True)
-        write(DROPIN,b'[Unit]\\nRequires=omnix-gostream-api-guard.service\\nAfter=omnix-gostream-api-guard.service\\n',0o644)
+        write(DROPIN,b'[Unit]\nRequires=omnix-gostream-api-guard.service\nAfter=omnix-gostream-api-guard.service\n',0o644)
         run(SYSTEMCTL,'daemon-reload')
         run(SYSTEMCTL,'enable','--now','omnix-gostream-api-guard.service')
     elif not all(exists): raise SystemExit('Partial guard configuration; review manually')
@@ -130,8 +143,7 @@ def main():
     # Dedicated inet table covers IPv4 and IPv6, independent of existing UFW.
     # Guard is installed before API configuration changes. A Docker dependency
     # enforces ordering at reboot. Do not flush or replace unrelated firewall rules.
-    write(RULE,b'table inet omnix_api_guard { chain input { type filter hook input priority -150; policy accept; iifname != "lo" tcp dport 8081 drop; } }\n')
-    run(NFT,'-c','-f',str(RULE))
+    write_guard_rule()
     write(GUARD,('[Unit]\nDescription=Omnix private OME API guard\nBefore=docker.service\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart='+NFT+' -f '+str(RULE)+'\n[Install]\nWantedBy=multi-user.target\n').encode(),0o644)
     DROPIN.parent.mkdir(mode=0o755,parents=True,exist_ok=True)
     write(DROPIN,b'[Unit]\nRequires=omnix-gostream-api-guard.service\nAfter=omnix-gostream-api-guard.service\n',0o644)
