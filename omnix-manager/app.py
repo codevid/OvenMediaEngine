@@ -595,6 +595,47 @@ def stream_path(host, application, stream):
             raise ValueError('Invalid name')
     return '/v1/vhosts/'+quote(host,safe='')+'/apps/'+quote(application,safe='')+'/streams/'+quote(stream,safe='')
 
+def usage_counter(value):
+    # Counters are nonnegative integers; missing, malformed and boolean values
+    # are unknown, never a fabricated zero.
+    return value if type(value) is int and 0<=value<=2**64-1 else None
+
+def usage_dashboard():
+    # One application, two read-only requests: no per-stream fan-out.
+    # Application aggregates avoid summing overlapping input/output metrics.
+    cfg=operations_policy()
+    host,application=cfg.get('host','default'),cfg.get('application','app')
+    try: path=app_path(host,application)
+    except ValueError:
+        host,application='default','app'
+        path=app_path(host,application)
+    inventory=api_get(path+'/streams')
+    stats=api_get('/v1/stats/current'+path[3:])
+    stats=stats if isinstance(stats,dict) else {}
+    valid_inventory=isinstance(inventory,list)
+    all_names=list(dict.fromkeys(n for n in inventory if list_names([n]))) if valid_inventory else []
+    keys=('totalConnections','maxTotalConnections','totalBytesIn','totalBytesOut')
+    counters={key:usage_counter(stats.get(key)) for key in keys}
+    raw=stats.get('connections')
+    raw=raw if isinstance(raw,dict) else {}
+    protocols=[{'label':label,'count':usage_counter(raw.get(key))} for key,label in (
+        ('webrtc','WebRTC'),('llhls','LLHLS'),('hlsv3','HLS v3'),('hls','HLS'),('srt','SRT'),('ovt','OVT'),('push','Push'),('file','File'),('thumbnail','Thumbnail')) if key in raw]
+    max_protocol=max((row['count'] or 0 for row in protocols),default=0)
+    for row in protocols:
+        row['percent']=round(100*row['count']/max_protocol) if max_protocol and row['count'] is not None else 0
+    times={}
+    for key in ('createdTime','lastUpdatedTime','lastRecvTime','lastSentTime','maxTotalConnectionTime'):
+        value=stats.get(key)
+        if isinstance(value,str) and len(value)<=64:
+            try: datetime.datetime.fromisoformat(value.replace('Z','+00:00'));times[key]=value
+            except ValueError: pass
+    complete=valid_inventory and all(v is not None for v in counters.values())
+    return {'host':host,'application':application,'inventory_ok':valid_inventory,'stream_count':len(inventory) if valid_inventory else None,
+            'streams':all_names[:50],'omitted':len(inventory)-min(len(all_names),50) if valid_inventory else 0,
+            'counters':counters,'protocols':protocols,'times':times,
+            'status':'Available' if complete else ('Partial data' if valid_inventory or any(v is not None for v in counters.values()) else 'Unavailable'),
+            'sampled':datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')}
+
 def stream_details(host, application, stream):
     path=stream_path(host,application,stream)
     if host not in list_names(api_get()): return {},{}
@@ -1326,7 +1367,7 @@ def index():
     public_snapshot['engine']='PiStream'
     fields=snapshot.get('llhls')
     if not isinstance(fields,dict): fields={'segment':3,'chunk':0.5,'count':3}
-    return render_template_string(PAGE, engine_rows=engine_rows, engine_status=engine_status, policy_status=policy_status, version=VERSION, readiness=readiness_checks() if page=='readiness' else [], personal_mfa=security_info[0], personal_sessions=security_info[1], cameras=cameras, camera_status=camera_status, library_files=library_rows() if page=='library' else [], library_ready=library_enabled(), target_rows=target_rows, push_tasks=push_tasks, push_status=push_status, channels=channels, player_ready=player_ready(), logo=brand_asset_exists('logo'), favicon=brand_asset_exists('favicon'), current_role=g.role, current_user=g.username, users=accounts_list() if page=='users' else [], playback=playback, brand=branding(), lang=lang, events=audit_rows() if page=='audit' else [], history=history, record_enabled=record_enabled, record_rows=record_rows, record_streams=record_streams, record_status=record_status, rh=rh, ra=ra, days=days, ai_ready=(ETC/'local-ai.json').is_file(), page=page, title=TH_NAV.get(page,labels[page]) if lang=='th' else labels[page], pages=localized, metrics=metrics(), snapshot=snapshot, public_snapshot=public_snapshot, fields=fields,csrf=session['csrf'],mfa=(ETC/'totp.secret').exists(),inventory=inventory,stream=stream,detail=detail,stats=stats,names=list_names(inventory),host=host,application=application,cert=cert_status() if page=='ssl' else {},origin=(ETC/'origin').read_text().strip())
+    return render_template_string(PAGE, usage=usage_dashboard() if page=='dashboard' else {}, usage_refresh=request.args.get('refresh')=='1', engine_rows=engine_rows, engine_status=engine_status, policy_status=policy_status, version=VERSION, readiness=readiness_checks() if page=='readiness' else [], personal_mfa=security_info[0], personal_sessions=security_info[1], cameras=cameras, camera_status=camera_status, library_files=library_rows() if page=='library' else [], library_ready=library_enabled(), target_rows=target_rows, push_tasks=push_tasks, push_status=push_status, channels=channels, player_ready=player_ready(), logo=brand_asset_exists('logo'), favicon=brand_asset_exists('favicon'), current_role=g.role, current_user=g.username, users=accounts_list() if page=='users' else [], playback=playback, brand=branding(), lang=lang, events=audit_rows() if page=='audit' else [], history=history, record_enabled=record_enabled, record_rows=record_rows, record_streams=record_streams, record_status=record_status, rh=rh, ra=ra, days=days, ai_ready=(ETC/'local-ai.json').is_file(), page=page, title=TH_NAV.get(page,labels[page]) if lang=='th' else labels[page], pages=localized, metrics=metrics() if page!='dashboard' else {}, snapshot=snapshot, public_snapshot=public_snapshot, fields=fields,csrf=session['csrf'],mfa=(ETC/'totp.secret').exists(),inventory=inventory,stream=stream,detail=detail,stats=stats,names=list_names(inventory),host=host,application=application,cert=cert_status() if page=='ssl' else {},origin=(ETC/'origin').read_text().strip())
 
 @app.post('/manager/draft')
 def draft():
@@ -1348,6 +1389,8 @@ PAGE = r"""<!doctype html>
 /* Production navigation and control layout */
 body{font-size:15px}.shell{grid-template-columns:268px minmax(0,1fr)}aside{padding:16px 12px;position:sticky;top:74px;height:calc(100vh - 74px);overflow-y:auto;align-self:start}aside .nav-group{margin:0 0 18px}aside h4{display:block;margin:0 0 7px;padding:10px 13px;background:#285c87;color:#fff;border-radius:7px;font-size:13px;font-weight:800;letter-spacing:.35px;text-transform:none;line-height:1.4}aside a{font-size:14px;font-weight:550;padding:10px 13px;border-left:3px solid transparent;line-height:1.45}aside a.active{border-left-color:#216ba4;background:#d0e5f7;color:#154a76;font-weight:750}aside a:hover{background:#d8e9f9}a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #1769a5;outline-offset:3px}button:hover,.button:hover{background:#205c8b}button:disabled{opacity:.5;cursor:not-allowed}button,.button{min-height:42px;vertical-align:middle}.button.secondary{background:#e4eff9;color:#174f7c;border:1px solid #b4d1e8}.button.secondary:hover{background:#d0e5f7}button.danger{background:#a53337}button.danger:hover{background:#81272b}.actions{display:flex;gap:10px;flex-wrap:wrap;margin:12px 0}label.check{display:flex;align-items:center;gap:9px}input[type=checkbox]{display:inline-block;width:18px;height:18px;max-width:none;vertical-align:middle;margin:0 7px 0 0}header{gap:12px}header>div:last-child{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}header .pill{overflow-wrap:anywhere}main{min-width:0}.panel{overflow-x:auto}table{min-width:0}td form{min-width:150px}a:hover{text-decoration:underline}aside a:hover,.button:hover{text-decoration:none}
 @media(max-width:800px){header{height:auto;min-height:74px;position:static;flex-wrap:wrap;padding:14px}header>div:last-child{justify-content:flex-start}.shell{grid-template-columns:minmax(0,1fr)}aside{position:static;height:auto;max-height:300px;display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;overflow:auto;padding:10px}aside h4{display:block}aside a{white-space:normal;padding:8px 10px}.nav-group{min-width:0}main{padding:14px}.panel{padding:15px}h1{font-size:24px}table{font-size:13px}td,th{padding:9px 6px}}
+/* Usage dashboard only */
+.usage-head{display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:10px}.usage-head h2{margin-bottom:4px}.usage-head p{margin:5px 0}.usage-state{font-size:12px}.usage-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr));gap:12px;margin:18px 0}.usage-kpi{border-top:3px solid #6ba6d3;padding:18px}.usage-kpi strong{margin:10px 0 5px;font-variant-numeric:tabular-nums}.usage-split{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.usage-split .panel{margin:0;min-width:0}.usage-protocol{display:grid;grid-template-columns:90px minmax(30px,1fr) minmax(35px,auto);align-items:center;gap:10px;padding:9px 0}.usage-protocol meter{width:100%;height:18px;accent-color:#2875b5}.usage-protocol strong{text-align:right;font-variant-numeric:tabular-nums}.usage-actions{margin:0}.usage-actions .button{font-size:13px;padding:9px 12px}.usage-head .actions{margin:0}@media(max-width:1000px){.usage-split{grid-template-columns:minmax(0,1fr)}}@media(max-width:480px){.usage-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.usage-kpi{padding:12px}.usage-kpi strong{font-size:20px}.usage-protocol{grid-template-columns:70px minmax(20px,1fr) auto;gap:6px}}
 /* Final 1.0 visual system */
 :root{--ink:#193b58;--blue:#246a9f;--muted:#526e86}
 .shell{grid-template-columns:284px minmax(0,1fr)}
@@ -1379,7 +1422,29 @@ label.check{align-items:flex-start}label.check input{flex:none;margin-top:2px}
 @media(max-width:1000px){.shell{grid-template-columns:minmax(0,1fr)}aside{position:static;height:auto;max-height:320px;display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px;padding:12px}.nav-title{grid-column:1/-1;margin:0 0 2px}aside .nav-group{margin:0}aside h4{font-size:15px}aside a{white-space:normal}main{padding:16px}.split{grid-template-columns:minmax(0,1fr)}header{padding:12px 15px}header>div:last-child{justify-content:flex-start}.panel{padding:15px}h1{font-size:25px}}
 @media(max-width:480px){aside{grid-template-columns:repeat(2,minmax(0,1fr));max-height:260px;gap:8px}aside h4{font-size:14px;padding:9px 8px}aside a{font-size:13px;padding:8px}.grid{grid-template-columns:minmax(0,1fr)}.panel{padding:12px}.engine-table td form{min-width:0}.engine-table th:nth-child(2),.engine-table td:nth-child(2){display:none}header .pill{font-size:11px}main{padding:12px}td,th{padding:8px 5px}.actions .button{flex:1 1 auto}}
 </style></head><body><a class="skip-link" href="#main-content">Skip to main content</a><header><div><div class="brand">{% if logo %}<img src="/manager/brand/logo.png" alt="Logo" style="max-width:90px;max-height:40px;vertical-align:middle">{% endif %} {{brand.name}}</div><div class="sub">{{brand.subtitle}} · Powered by PiStream</div></div><div><form action="/manager/language" method="post" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><button name="lang" value="{{'en' if lang=='th' else 'th'}}" style="padding:7px">{{'EN' if lang=='th' else 'ไทย'}}</button></form> <span class="pill">{{current_user}} · {{current_role}}</span> <small>{{version}}</small><form action="/manager/logout" method="post" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><button style="padding:7px 12px;margin-left:8px">Sign out</button></form></div></header><div class="shell"><aside aria-label="Navigation"><div class="nav-title">{{'เมนูระบบ' if lang=='th' else 'Management menu'}}</div>{% for group,items in pages.items() %}<section class="nav-group"><h4>{{group}}</h4>{% for key,label in items %}<a class="{{'active' if page==key else ''}}" {% if page==key %}aria-current="page"{% endif %} href="/manager/?page={{key}}">{{label}}</a>{% endfor %}</section>{% endfor %}</aside><main id="main-content"><small>Management Console / {{title}}</small><h1>{{title}}</h1><p class="muted">PiStream management · {{origin}} · Engine compatibility 0.20.0</p>
-{% if page in ('dashboard','monitor') %}
+{% if page=='dashboard' %}
+<div class="usage-head panel"><div><h2>Streaming Usage Overview</h2><p class="muted">{{usage.host}} / {{usage.application}} · Application statistics from private PiStream API</p><p class="usage-state"><strong>{{usage.status}}</strong> · Requested at {{usage.sampled}}</p></div><div class="actions"><a class="button secondary" href="/manager/?page=dashboard{% if usage_refresh %}&amp;refresh=1{% endif %}">Refresh now</a><a class="button secondary" href="/manager/?page=dashboard{% if not usage_refresh %}&amp;refresh=1{% endif %}">{{'Pause auto-refresh' if usage_refresh else 'Auto-refresh 30s'}}</a></div></div>
+{% if usage.status!='Available' %}<p class="notice">Some PiStream data is unavailable. A dash means unknown, not zero. Check private API connectivity and the configured application.</p>{% endif %}
+<div class="usage-kpis">
+{% for label,value,unit in [('Active input streams',usage.stream_count,'streams'),('Current sessions',usage.counters.totalConnections,'connections'),('Peak concurrent sessions',usage.counters.maxTotalConnections,'since statistics reset'),('Total data received',usage.counters.totalBytesIn,'GB'),('Total data delivered',usage.counters.totalBytesOut,'GB')] %}
+<div class="tile usage-kpi"><small>{{label}}</small><strong>{% if value is none %}—{% elif unit=='GB' %}{{'%.3f'|format(value/1000000000)}}{% else %}{{'{:,}'.format(value)}}{% endif %}</strong><small>{{unit}}</small></div>
+{% endfor %}
+</div>
+<div class="usage-split">
+<section class="panel"><h2>Connections by delivery protocol</h2><p class="muted">Current sessions; bars relative to the largest reported protocol.</p>
+{% for protocol in usage.protocols %}<div class="usage-protocol"><span>{{protocol.label}}</span><meter min="0" max="100" value="{{protocol.percent}}" aria-label="{{protocol.label}} relative connections"></meter><strong>{{'{:,}'.format(protocol.count) if protocol.count is not none else '—'}}</strong></div>{% else %}<p class="notice">No protocol statistics returned.</p>{% endfor %}
+</section>
+<section class="panel"><h2>Traffic & session statistics</h2><table>
+<tr><th>Metric</th><th>Value</th></tr><tr><td>Received bytes</td><td>{{'{:,}'.format(usage.counters.totalBytesIn) if usage.counters.totalBytesIn is not none else '—'}}</td></tr><tr><td>Delivered bytes</td><td>{{'{:,}'.format(usage.counters.totalBytesOut) if usage.counters.totalBytesOut is not none else '—'}}</td></tr>
+{% for key,label in [('createdTime','Statistics created'),('lastUpdatedTime','Last engine update'),('lastRecvTime','Last received data'),('lastSentTime','Last delivered data'),('maxTotalConnectionTime','Peak session time')] %}<tr><td>{{label}}</td><td>{{usage.times.get(key,'—')}}</td></tr>{% endfor %}</table><small>Engine-reported cumulative counters; not a daily or billing-period total. Sessions are not unique people.</small></section>
+</div>
+<section class="panel"><div class="usage-head"><div><h2>Active Stream Inventory</h2><p class="muted">Incoming streams in {{usage.host}} / {{usage.application}}. Inspect individual stream statistics or open playback.</p></div><div class="actions"><a class="button secondary" href="/manager/?page=streams&amp;host={{usage.host|urlencode}}&amp;app={{usage.application|urlencode}}">All incoming streams</a><a class="button secondary" href="/manager/?page=multiview&amp;host={{usage.host|urlencode}}&amp;app={{usage.application|urlencode}}">Multi-view</a></div></div>
+<table><thead><tr><th>Stream</th><th>Status</th><th>Actions</th></tr></thead><tbody>{% for name in usage.streams %}<tr><td><strong>{{name}}</strong></td><td>Present</td><td><div class="actions usage-actions"><a class="button secondary" href="/manager/?page=detail&amp;host={{usage.host|urlencode}}&amp;app={{usage.application|urlencode}}&amp;stream={{name|urlencode}}">Statistics</a><a class="button secondary" href="/manager/?page=player&amp;host={{usage.host|urlencode}}&amp;app={{usage.application|urlencode}}&amp;stream={{name|urlencode}}">Playback</a></div></td></tr>{% else %}<tr><td colspan="3">{{'No active streams' if usage.inventory_ok and usage.stream_count==0 else 'No displayable stream names returned'}}</td></tr>{% endfor %}</tbody></table>
+{% if usage.omitted %}<p class="muted">{{usage.omitted}} entries omitted (display limit 50 or unsupported names).</p>{% endif %}
+</section>
+<div class="panel"><h2>Operations shortcuts</h2><div class="actions"><a class="button secondary" href="/manager/?page=monitor">Server Monitor</a>{% if current_role in ('owner','admin') %}<a class="button secondary" href="/manager/?page=engine-control">PiStream Control</a><a class="button secondary" href="/manager/?page=library">Recording Library</a><a class="button secondary" href="/manager/?page=readiness">Production Readiness</a>{% endif %}</div><p class="muted">This dashboard is read-only. Host CPU, memory, disk and network telemetry remain in Server Monitor. Historical usage is not collected by this release.</p></div>
+{% if usage_refresh %}<div id="usage-auto-refresh" aria-live="polite" class="muted">Auto-refresh every 30 seconds while this tab is visible.</div><script src="/manager/ui.js" defer></script>{% endif %}
+{% elif page=='monitor' %}
 <div class="grid">{% for k,v in metrics.items() %}<div class="tile"><small>{{k}}</small><strong>{{v}}</strong></div>{% endfor %}</div>
 <div class="split"><div class="panel"><h2>PiStream status</h2><p><span class="pill">{{'Running (snapshot)' if snapshot.get('running') else 'Unknown / stopped'}}</span></p><p>Network: {{snapshot.get('network','Unknown')}}</p><p>Restart count: {{snapshot.get('restart_count','Unknown')}}</p><small>Snapshot refreshed by systemd timer</small></div><div class="panel"><h2>Streaming configuration</h2><table>{% for k,v in fields.items() %}<tr><td>{{k}}</td><td>{{v}}</td></tr>{% endfor %}</table>{% if current_role in ('owner','admin') %}<p><a class="button secondary" href="/manager/?page=llhls">Configure LLHLS</a></p>{% endif %}</div></div>
 <div class="panel"><h2>CPU utilization per logical core</h2><p class="muted" id="sample-status">Collecting first sample…</p><div class="cores" id="cores"></div></div><div class="panel"><h2>Network throughput</h2><div id="network">Waiting for two samples…</div></div><script src="/manager/ui.js" defer></script>
@@ -1416,6 +1481,7 @@ label.check{align-items:flex-start}label.check input{flex:none;margin-top:2px}
 <footer>{{brand.name}} · v{{version}} · Powered by PiStream</footer></main></div></body></html>"""
 JS = r"""(()=>{
 const by=id=>document.getElementById(id);
+if(by('usage-auto-refresh')){setInterval(()=>{if(document.visibilityState==='visible')location.reload();},30000);}
 if(by('estimate')){
  const calc=()=>{const b=Number(by('bw').value),r=Number(by('br').value),f=Number(by('fraction').value);by('estimate').textContent=b>0&&r>0&&f>0&&f<=100?Math.floor(b/r*f/100).toLocaleString():'Invalid input';};
  ['bw','br','fraction'].forEach(id=>by(id).addEventListener('input',calc));calc();
