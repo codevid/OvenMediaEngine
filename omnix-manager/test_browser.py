@@ -16,7 +16,7 @@ def main():
         (p/'origin').write_text(ORIGIN)
         (p/'operations.json').write_text(json.dumps({'enabled':True,'host':'default','application':'app','terminate':True,'terminate_all':True}))
         def fake_api(path='/v1/vhosts'):
-            return {'/v1/vhosts':['default'],'/v1/vhosts/default/apps':['app'],'/v1/vhosts/default/apps/app/streams':['live01','live02'],'/v1/vhosts/default/apps/app/streams/live01':{'name':'live01'},'/v1/stats/current/vhosts/default/apps/app/streams/live01':{'totalConnections':1}}.get(path,[])
+            return {'/v1/vhosts':['default'],'/v1/vhosts/default/apps':['app'],'/v1/vhosts/default/apps/app/streams':['live01','live02'],'/v1/stats/current/vhosts/default/apps/app':{'totalConnections':17,'maxTotalConnections':32,'totalBytesIn':1000000000,'totalBytesOut':3000000000,'connections':{'webrtc':10,'llhls':7}},'/v1/vhosts/default/apps/app/streams/live01':{'name':'live01'},'/v1/stats/current/vhosts/default/apps/app/streams/live01':{'totalConnections':1}}.get(path,[])
         def fake_auth():
             g.username='admin'
             g.role='owner'
@@ -45,6 +45,17 @@ def main():
                 page.on('pageerror',lambda error:errors.append(str(error)))
                 response=page.goto(ORIGIN+'/manager/?page=dashboard')
                 assert response.status==200
+                assert page.locator('.usage-kpi').count()==5
+                assert page.locator('.usage-kpi strong').all_inner_texts()==['2','17','32','1.000','3.000']
+                assert page.locator('#cores').count()==0
+                assert page.locator('.usage-protocol').count()==2
+                assert page.get_by_role('link',name='Statistics',exact=True).count()==2
+                page.get_by_role('link',name='Statistics',exact=True).first.click()
+                assert 'page=detail' in page.url
+                page.goto(ORIGIN+'/manager/?page=monitor')
+                assert page.locator('#cores').count()==1
+                assert page.locator('.usage-kpi').count()==0
+                page.goto(ORIGIN+'/manager/?page=dashboard')
                 assert page.locator('aside h4').count()==4
                 assert all(page.locator('aside h4').nth(i).is_visible() for i in range(4))
                 assert float(page.locator('aside h4').first.evaluate("e=>getComputedStyle(e).fontSize").removesuffix('px'))>=14
