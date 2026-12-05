@@ -278,4 +278,33 @@ class SecurityTests(unittest.TestCase):
             self.assertEqual(im.format,'PNG')
             self.assertEqual(im.width,im.height)
             im.verify()
+    def test_rc18_recording_ranges(self):
+        for value,want in (('',(0,99,False)),('bytes=0-9',(0,9,True)),('bytes=90-999',(90,99,True)),('bytes=-10',(90,99,True)),('bytes=50-', (50,99,True))):
+            self.assertEqual(app.recording_range(value,100),want)
+        for value in ('bytes=100-','bytes=10-9','bytes=-0','bytes=0-1,5-9','items=0-9','bytes=-'):
+            with self.assertRaises(ValueError): app.recording_range(value,100)
+    def test_rc18_recording_media_response(self):
+        import io
+        with app.app.test_request_context('/manager/recording-media?name=test.mp4',headers={'Range':'bytes=2-5'}):
+            with patch.object(app,'open_recording',return_value=(io.BytesIO(b'0123456789'),10)):
+                response=app.recording_media()
+                self.assertEqual(response.status_code,206)
+                self.assertEqual(response.headers['Content-Range'],'bytes 2-5/10')
+                self.assertEqual(response.get_data(),b'2345')
+                response.close()
+        with app.app.test_request_context('/manager/recording-media?name=test.mp4',headers={'Range':'bytes=99-'}):
+            with patch.object(app,'open_recording',return_value=(io.BytesIO(b'0123456789'),10)):
+                response=app.recording_media()
+                self.assertEqual(response.status_code,416)
+                self.assertEqual(response.headers['Content-Range'],'bytes */10')
+    def test_rc18_recording_permissions(self):
+        for role in ('viewer','operator','unknown'):
+            self.assertFalse(app.route_allowed(role,'/manager/recording-media'))
+            self.assertFalse(app.route_allowed(role,'/manager/recording-play'))
+        for role in ('owner','admin'):
+            self.assertTrue(app.route_allowed(role,'/manager/recording-media'))
+            self.assertTrue(app.route_allowed(role,'/manager/recording-play'))
+        for name in ('../secret.mp4','/etc/passwd','test.mp4/other','test.html'):
+            self.assertFalse(app.library_name(name))
+        self.assertTrue(app.library_name('test-01.mp4'))
 if __name__=='__main__': unittest.main()
