@@ -38,7 +38,58 @@ def probe(token):
         return r.status==200
     finally:
         c.close()
+def adopt_existing():
+    """Bind the manager to an existing API without changing XML or restarting OME."""
+    import tempfile
+    if not Path(NFT).exists(): raise SystemExit('Install nftables first')
+    if CONFIG.is_symlink() or not CONFIG.is_file(): raise SystemExit('Unexpected config path')
+    if run(DOCKER,'inspect','-f','{{.HostConfig.NetworkMode}}','ovenmediaengine')!='host' or run(DOCKER,'inspect','-f','{{.State.Running}}','ovenmediaengine')!='true':
+        raise SystemExit('Expected a running host-network OME container')
+    raw=CONFIG.read_bytes()
+    if len(raw)>1048576 or re.search(br'<!\\s*(DOCTYPE|ENTITY)',raw,re.I): raise SystemExit('Unsafe XML')
+    root=ET.fromstring(raw)
+    if root.tag!='Server' or root.get('version')!='8' or root.findtext('Bind/Managers/API/Port')!='8081' or root.find('Bind/Managers/API/TLSPort') is not None:
+        raise SystemExit('Expected explicit TCP 8081 API without a separate TLS port; review manually')
+    token=(root.findtext('Managers/API/AccessToken') or '').encode()
+    if len(token)<32 or token.strip()!=token: raise SystemExit('Existing token too short or has whitespace; rotate in maintenance')
+    if run(DOCKER,'exec','ovenmediaengine','sha256sum','/opt/ovenmediaengine/bin/origin_conf/Server.xml').split()[0]!=hashlib.sha256(raw).hexdigest():
+        raise SystemExit('Config mount checksum mismatch')
+    files=(RULE,GUARD,DROPIN)
+    if any(p.is_symlink() for p in (*files,TOKEN)): raise SystemExit('Unexpected symlink')
+    exists=[p.exists() for p in files]
+    if not any(exists):
+        write(RULE,b'table inet omnix_api_guard { chain input { type filter hook input priority -150; policy accept; iifname != "lo" tcp dport 8081 drop; } }\\n')
+        run(NFT,'-c','-f',str(RULE))
+        write(GUARD,('[Unit]\\nDescription=Omnix private OME API guard\\nBefore=docker.service\\n[Service]\\nType=oneshot\\nRemainAfterExit=yes\\nExecStart='+NFT+' -f '+str(RULE)+'\\n[Install]\\nWantedBy=multi-user.target\\n').encode(),0o644)
+        DROPIN.parent.mkdir(mode=0o755,parents=True,exist_ok=True)
+        write(DROPIN,b'[Unit]\\nRequires=omnix-gostream-api-guard.service\\nAfter=omnix-gostream-api-guard.service\\n',0o644)
+        run(SYSTEMCTL,'daemon-reload')
+        run(SYSTEMCTL,'enable','--now','omnix-gostream-api-guard.service')
+    elif not all(exists): raise SystemExit('Partial guard configuration; review manually')
+    rules=run(NFT,'list','table','inet','omnix_api_guard')
+    if 'iifname != "lo" tcp dport 8081 drop' not in rules: raise SystemExit('Private API guard missing')
+    run(SYSTEMCTL,'is-active','omnix-gostream-api-guard.service')
+    run(SYSTEMCTL,'is-enabled','omnix-gostream-api-guard.service')
+    if 'Requires=omnix-gostream-api-guard.service' not in DROPIN.read_text() or 'After=omnix-gostream-api-guard.service' not in DROPIN.read_text():
+        raise SystemExit('Docker guard dependency missing')
+    if not probe(token): raise SystemExit('Existing API rejected configured token')
+    if CONFIG.read_bytes()!=raw: raise SystemExit('XML changed externally')
+    fd,name=tempfile.mkstemp(prefix='.api-token-',dir=TOKEN.parent)
+    try:
+        with os.fdopen(fd,'wb') as f:
+            os.fchmod(f.fileno(),0o640)
+            os.fchown(f.fileno(),0,grp.getgrnam('gostream').gr_gid)
+            f.write(token)
+            f.flush();os.fsync(f.fileno())
+        os.replace(name,TOKEN)
+    finally:
+        if os.path.exists(name): os.unlink(name)
+    print('Existing private API linked. XML and OME container unchanged. Run verify-engine.py.')
+
 def main():
+    if os.geteuid()==0 and sys.argv[1:]==['--adopt-existing']:
+        adopt_existing()
+        return
     if os.geteuid()!=0 or sys.argv[1:]!=['--maintenance']:
         raise SystemExit('Run as root with --maintenance; this disconnects all viewers.')
     if not Path(NFT).exists(): raise SystemExit('Install nftables package first.')
