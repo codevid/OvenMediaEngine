@@ -417,4 +417,13 @@ class SecurityTests(unittest.TestCase):
             with patch.object(app,'BASE',p),patch.object(app,'ETC',p),patch.object(app,'AUTHDB',p/'auth.db'),patch.object(app,'ANALYTICS',p/'metrics.db'),patch.object(app,'api_get',return_value=[]),patch.object(app,'cert_status',return_value={}),patch.object(app,'player_ready',return_value=False):
                 rows=app.readiness_checks()
                 self.assertEqual(next(r['status'] for r in rows if r['name']=='Telemetry freshness'),'PASS')
+    def test_production_terminate_all_policy(self):
+        config={'enabled':True,'host':'default','application':'app','terminate':True,'terminate_all':True}
+        with patch.object(app,'operations_policy',return_value=config),patch.object(app,'api_get',return_value=['live01','live02']),patch.object(app,'camera_sources',return_value={}):
+            rows,_=app.engine_control_rows()
+            self.assertEqual([r['can_stop'] for r in rows],[True,True])
+        config['terminate']=False
+        with patch.object(app,'operations_policy',return_value=config),patch.object(app,'api_get',return_value=['live01','live02']),patch.object(app,'camera_sources',return_value={}):
+            rows,_=app.engine_control_rows()
+            self.assertEqual([r['can_stop'] for r in rows],[False,False])
 if __name__=='__main__': unittest.main()
