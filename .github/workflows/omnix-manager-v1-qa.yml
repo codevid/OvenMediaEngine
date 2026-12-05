@@ -8,11 +8,11 @@ permissions:
 jobs:
   manager-tests:
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install distro dependencies
-        run: sudo apt-get update && sudo apt-get install -y python3-flask python3-qrcode python3-pil nftables
+        run: sudo apt-get update && sudo apt-get install -y python3-flask python3-qrcode python3-pil nftables python3-venv
       - name: Validate syntax and test
         working-directory: omnix-manager
         run: |
@@ -24,3 +24,12 @@ jobs:
         run: |
           set -o pipefail
           /usr/bin/python3 -c "import runpy,sys; sys.stdout.buffer.write(runpy.run_path('enable-api.py')['GUARD_RULE'])" | sudo nft -c -f -
+      - name: Install browser QA tools (CI only)
+        run: |
+          /usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/browser-qa"
+          "$RUNNER_TEMP/browser-qa/bin/pip" install playwright==1.51.0
+          "$RUNNER_TEMP/browser-qa/bin/python" -m playwright install --with-deps chromium
+      - name: Chromium desktop and mobile QA
+        working-directory: omnix-manager
+        run: |
+          "$RUNNER_TEMP/browser-qa/bin/python" test_browser.py
