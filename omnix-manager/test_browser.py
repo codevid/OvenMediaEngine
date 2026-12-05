@@ -54,6 +54,10 @@ def main():
                     page.wait_for_url(ORIGIN+link)
                     assert page.locator('aside a[aria-current=page]').get_attribute('href')==link,link
                     assert page.locator('main h1').is_visible(),link
+                    visible=page.locator('body').inner_text()
+                    import re
+                    assert not re.search(r'\bOME\b|OvenMediaEngine|OvenPlayer',visible,re.I),(link,'legacy visible engine branding')
+                    assert 'PiStream' in visible,link
                     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 2'),(width,link,'horizontal document overflow')
                 page.locator('aside a[href="/manager/?page=engine-control"]').click()
                 assert page.locator('.stop-disclosure').count()==2
