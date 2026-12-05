@@ -36,6 +36,8 @@ def route_allowed(role,path):
     admin=op|{'/manager/expert-plan','/manager/draft','/manager/audit.csv','/manager/push-action','/manager/camera-start','/manager/recording-download'}
     return role=='owner' or path in {'admin':admin,'operator':op,'viewer':common}.get(role,set())
 def mfa_tables(c):
+    c.execute('CREATE TABLE IF NOT EXISTS owner_revision (id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL)')
+    c.execute('INSERT OR IGNORE INTO owner_revision VALUES (1,0)')
     c.execute('CREATE TABLE IF NOT EXISTS user_mfa (username TEXT PRIMARY KEY,secret TEXT NOT NULL,last_step INTEGER NOT NULL)')
     c.execute('CREATE TABLE IF NOT EXISTS mfa_pending (username TEXT PRIMARY KEY,secret TEXT NOT NULL,expires INTEGER NOT NULL,session_digest TEXT NOT NULL,revision INTEGER NOT NULL)')
     c.execute('CREATE TABLE IF NOT EXISTS recovery_codes (username TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(username,digest))')
@@ -78,7 +80,8 @@ def revoke_one_session():
 
 @app.post('/manager/mfa')
 def manage_mfa():
-    if g.username=='admin': abort(403)
+    owner=g.username=='admin'
+    if owner and (ETC/'totp.secret').exists(): abort(409)
     action=request.form.get('action','')
     password=request.form.get('password','')
     code=request.form.get('otp','')
@@ -91,7 +94,7 @@ def manage_mfa():
         c.execute('INSERT INTO attempts VALUES (?)',(now,))
     with db() as c:
         account_tables(c);mfa_tables(c)
-        row=c.execute('SELECT password,revision,enabled FROM accounts WHERE username=?',(g.username,)).fetchone()
+        row=((ETC/'password.hash').read_text().strip(),c.execute('SELECT revision FROM owner_revision WHERE id=1').fetchone()[0],1) if owner else c.execute('SELECT password,revision,enabled FROM accounts WHERE username=?',(g.username,)).fetchone()
     if not row or row[2]!=1 or not check_password_hash(row[0],password):
         audit('mfa_reauth_failed')
         abort(403)
@@ -99,7 +102,9 @@ def manage_mfa():
     with db() as c:
         account_tables(c);mfa_tables(c)
         c.execute('BEGIN IMMEDIATE')
-        if not c.execute('SELECT 1 FROM accounts WHERE username=? AND enabled=1 AND revision=?',(g.username,row[1])).fetchone(): abort(409)
+        if owner:
+            if (ETC/'totp.secret').exists() or c.execute('SELECT revision FROM owner_revision WHERE id=1').fetchone()[0]!=row[1]: abort(409)
+        elif not c.execute('SELECT 1 FROM accounts WHERE username=? AND enabled=1 AND revision=?',(g.username,row[1])).fetchone(): abort(409)
         if not c.execute('SELECT 1 FROM sessions s JOIN session_accounts a ON a.digest=s.digest WHERE s.digest=? AND s.expires>? AND a.username=? AND a.revision=?',(sd,now,g.username,row[1])).fetchone(): abort(401)
         current=c.execute('SELECT secret,last_step FROM user_mfa WHERE username=?',(g.username,)).fetchone()
         if action=='begin':
@@ -123,7 +128,8 @@ def manage_mfa():
             c.execute('DELETE FROM recovery_codes WHERE username=?',(g.username,))
         if action!='begin':
             c.execute('DELETE FROM mfa_pending WHERE username=?',(g.username,))
-            c.execute('UPDATE accounts SET revision=revision+1 WHERE username=?',(g.username,))
+            if owner: c.execute('UPDATE owner_revision SET revision=revision+1 WHERE id=1')
+            else: c.execute('UPDATE accounts SET revision=revision+1 WHERE username=?',(g.username,))
             revoke_account(c,g.username)
     audit('mfa_'+action)
     if action=='begin':
@@ -362,7 +368,10 @@ def authenticated():
         row=c.execute('SELECT a.username,a.revision FROM sessions s JOIN session_accounts a ON a.digest=s.digest WHERE s.digest=? AND s.expires>?',(digest_session(sid),int(time.time()))).fetchone()
         if not row: return False
         username,revision=row
-        if username=='admin': role='owner'
+        if username=='admin':
+            mfa_tables(c)
+            if revision!=c.execute('SELECT revision FROM owner_revision WHERE id=1').fetchone()[0]: return False
+            role='owner'
         else:
             account=c.execute('SELECT role,enabled,revision FROM accounts WHERE username=?',(username,)).fetchone()
             if not account or account[1]!=1 or account[2]!=revision or account[0] not in ROLES[1:]: return False
@@ -444,6 +453,14 @@ def login():
                     c.execute('DELETE FROM mfa_used WHERE step<?',(step-4,))
                     c.execute('INSERT INTO mfa_used VALUES (?)',(step,))
                 except sqlite3.IntegrityError: valid=False
+    if valid and username=='admin':
+        with db() as c:
+            mfa_tables(c)
+            c.execute('BEGIN IMMEDIATE')
+            revision=c.execute('SELECT revision FROM owner_revision WHERE id=1').fetchone()[0]
+            row=c.execute('SELECT secret,last_step FROM user_mfa WHERE username=?',(username,)).fetchone()
+            if row and mfa: valid=False  # conflicting root and database MFA must be resolved by root
+            elif row: valid=consume_user_mfa(c,username,row[0],row[1],request.form.get('otp',''))
     if valid and username!='admin':
         with db() as c:
             account_tables(c);mfa_tables(c)
@@ -457,8 +474,11 @@ def login():
         return render_template_string(LOGIN,brand=branding(),logo=brand_asset_exists('logo'),favicon=brand_asset_exists('favicon'),csrf=session['csrf'],mfa=mfa,error='Invalid credentials or authenticator code.'),401
     sid=secrets.token_urlsafe(32)
     with db() as c:
+        account_tables(c);mfa_tables(c)
+        c.execute('BEGIN IMMEDIATE')
+        if username=='admin' and (revision!=c.execute('SELECT revision FROM owner_revision WHERE id=1').fetchone()[0] or mfa!=(ETC/'totp.secret').exists()): abort(409)
+        if username!='admin' and not c.execute('SELECT 1 FROM accounts WHERE username=? AND enabled=1 AND revision=?',(username,revision)).fetchone(): abort(409)
         c.execute('DELETE FROM sessions WHERE expires<=?',(now,))
-        account_tables(c)
         c.execute('DELETE FROM session_accounts WHERE digest NOT IN (SELECT digest FROM sessions)')
         c.execute('INSERT INTO sessions VALUES (?,?)',(digest_session(sid),now+28800))
         c.execute('INSERT INTO session_accounts VALUES (?,?,?)',(digest_session(sid),username,revision))
@@ -1101,7 +1121,7 @@ PAGE = r"""<!doctype html>
 {% elif page=='history' %}<div class="panel"><h2>Historical host telemetry</h2><p>One-second samples collected approximately every minute. Hourly buckets for 1 day, UTC daily buckets for longer periods. Not continuous utilization or viewer statistics.</p><p>{% for d in [1,7,30,90] %}<a class="button" href="/manager/?page=history&days={{d}}">{{d}} days</a> {% endfor %}</p><p><a href="/manager/report.csv?days={{days}}">Export CSV</a></p><div style="overflow:auto"><table><tr><th>UTC bucket (epoch)</th><th>Samples</th><th>Avg CPU %</th><th>Peak sampled CPU %</th><th>Steal %</th><th>RAM %</th><th>Disk %</th><th>RX Mbps</th><th>TX Mbps</th></tr>{% for row in history %}<tr>{% for key in ['ts','samples','cpu','peak_cpu','steal','ram','disk','rx','tx'] %}<td>{{row[key] if row[key] is not none else '—'}}</td>{% endfor %}</tr>{% else %}<tr><td colspan="9">Awaiting collector data or database unavailable</td></tr>{% endfor %}</table></div></div>
 {% elif page=='ai' %}<div class="panel"><h2>Local AI Performance Advisor</h2><p class="notice">Advisory only. Sends aggregated numeric host telemetry for the last 24 hours to a root-configured private IPv4 endpoint. No logs, credentials, stream URLs or shell execution.</p><p>Configuration: {{'Present — verify connectivity' if ai_ready else 'Not configured'}}</p><form method="post" action="/manager/ai/analyze"><input type="hidden" name="csrf" value="{{csrf}}"><button {{'disabled' if not ai_ready else ''}}>Analyze performance in Thai</button></form><p>AI output may be inaccurate. Validate recommendations independently.</p></div>
 {% elif page=='users' %}<div class="panel"><h2>User management</h2><p class="notice">The original admin account is the protected owner. Additional accounts do not inherit owner MFA. Role changes, disable and password reset revoke existing sessions.</p><form method="post" action="/manager/users"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="action" value="create"><label>Username<input name="username" required pattern="[a-z][a-z0-9_.-]{2,31}" maxlength="32"></label><label>Initial password<input name="password" type="password" required minlength="16" maxlength="128" autocomplete="new-password"></label><label>Role<select name="role"><option>viewer</option><option>operator</option><option>admin</option></select></label><button>Create account</button></form></div><div class="panel"><h2>Accounts</h2>{% for u in users %}<div class="panel"><strong>{{u.username}} · {{u.role}} · {{'Enabled' if u.enabled else 'Disabled'}}</strong>{% if u.role!='owner' %}<form method="post" action="/manager/users"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="username" value="{{u.username}}"><button name="action" value="{{'disable' if u.enabled else 'enable'}}">{{'Disable' if u.enabled else 'Enable'}}</button><label>Role<select name="role">{% for role in ['viewer','operator','admin'] %}<option {{'selected' if u.role==role else ''}}>{{role}}</option>{% endfor %}</select></label><button name="action" value="role">Change role</button></form><form method="post" action="/manager/users"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="username" value="{{u.username}}"><label>New password<input name="password" type="password" required minlength="16" maxlength="128" autocomplete="new-password"></label><button name="action" value="reset">Reset password</button></form>{% endif %}</div>{% endfor %}</div>
-{% elif page=='account' %}<div class="panel"><h2>My account</h2><p>{{current_user}} · {{current_role}}</p>{% if current_role!='owner' %}<form action="/manager/password" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><label>Current password<input type="password" name="old" required autocomplete="current-password"></label><label>New password<input type="password" name="new" minlength="16" maxlength="128" required autocomplete="new-password"></label><label>Confirm new password<input type="password" name="confirm" required autocomplete="new-password"></label><button>Change password and sign out</button></form>{% else %}<p>Owner password remains root-managed.</p>{% endif %}<form action="/manager/revoke-sessions" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><button>Sign out all my sessions</button></form></div><div class="panel"><h2>Authenticator security</h2>{% if current_role=='owner' %}<p>Owner TOTP remains root-managed.</p>{% else %}<p>{{'Enabled' if personal_mfa else 'Not enrolled'}}</p><form method="post" action="/manager/mfa"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="action" value="{{'disable' if personal_mfa else 'begin'}}"><label>Current password<input type="password" name="password" required autocomplete="current-password"></label>{% if personal_mfa %}<label>Authenticator or recovery code<input name="otp" required maxlength="32"></label>{% endif %}<button>{{'Disable MFA' if personal_mfa else 'Enroll MFA'}}</button></form>{% endif %}</div><div class="panel"><h2>Active sessions</h2><table><tr><th>Session reference</th><th>Expires UTC</th><th>Action</th></tr>{% for item in personal_sessions %}<tr><td>{{item.label}}{{' (current)' if item.current else ''}}</td><td>{{item.expires}}</td><td><form action="/manager/session-revoke" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="id" value="{{item.id}}"><button>Revoke</button></form></td></tr>{% endfor %}</table></div>
+{% elif page=='account' %}<div class="panel"><h2>My account</h2><p>{{current_user}} · {{current_role}}</p>{% if current_role!='owner' %}<form action="/manager/password" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><label>Current password<input type="password" name="old" required autocomplete="current-password"></label><label>New password<input type="password" name="new" minlength="16" maxlength="128" required autocomplete="new-password"></label><label>Confirm new password<input type="password" name="confirm" required autocomplete="new-password"></label><button>Change password and sign out</button></form>{% else %}<p>Owner password remains root-managed.</p>{% endif %}<form action="/manager/revoke-sessions" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><button>Sign out all my sessions</button></form></div><div class="panel"><h2>Authenticator security</h2>{% if current_role=='owner' and mfa %}<p>Owner TOTP is configured in the root-managed file. Existing MFA is preserved; migration requires root maintenance.</p>{% else %}<p>{{'Enabled' if personal_mfa else 'Not enrolled'}}</p><form method="post" action="/manager/mfa"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="action" value="{{'disable' if personal_mfa else 'begin'}}"><label>Current password<input type="password" name="password" required autocomplete="current-password"></label>{% if personal_mfa %}<label>Authenticator or recovery code<input name="otp" required maxlength="32"></label>{% endif %}<button>{{'Disable MFA' if personal_mfa else 'Enroll MFA'}}</button></form>{% endif %}</div><div class="panel"><h2>Active sessions</h2><table><tr><th>Session reference</th><th>Expires UTC</th><th>Action</th></tr>{% for item in personal_sessions %}<tr><td>{{item.label}}{{' (current)' if item.current else ''}}</td><td>{{item.expires}}</td><td><form action="/manager/session-revoke" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="id" value="{{item.id}}"><button>Revoke</button></form></td></tr>{% endfor %}</table></div>
 {% elif page=='branding' %}<div class="panel"><h2>Platform branding</h2><p class="notice">Change the displayed platform name and subtitle. No engine configuration is modified.</p><form method="post" action="/manager/branding"><input type="hidden" name="csrf" value="{{csrf}}"><label>Platform name<input required maxlength="60" name="name" value="{{brand.name}}"></label><label>Subtitle<input required maxlength="100" name="subtitle" value="{{brand.subtitle}}"></label><button>Save branding</button></form></div><div class="panel"><h2>Logo and favicon</h2><p>Minimal non-interlaced RGB/RGBA PNG, 8 KiB maximum, logo up to 512×512 and favicon up to 128×128. Images are public on the login page.</p>{% for kind in ['logo','favicon'] %}<form action="/manager/brand-upload" method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="kind" value="{{kind}}"><label>{{kind}}<input type="file" name="image" accept="image/png"></label><button name="action" value="upload">Upload</button> <button name="action" value="remove">Remove</button></form>{% endfor %}</div>
 {% elif page=='audit' %}<div class="panel"><h2>Audit trail</h2><p>Latest 200 recorded events since RC16, UTC. Retention up to 90 days / 10,000 events. Local operational log, not tamper-proof compliance storage.</p><p><a href="/manager/audit.csv">Export latest events CSV</a></p><table><tr><th>UTC Time</th><th>Event</th><th>Actor</th></tr>{% for row in events %}<tr><td>{{row.time}}</td><td>{{row.event}}</td><td>{{row.actor}}</td></tr>{% else %}<tr><td colspan="2">No audit events recorded</td></tr>{% endfor %}</table></div>
 {% elif page=='security' %}<div class="panel"><h2>Management security</h2><table><tr><td>Authentication</td><td>Secure session over TLS</td></tr><tr><td>Public access</td><td>Configured by nginx</td></tr><tr><td>CSRF</td><td>Origin and token validation</td></tr><tr><td>Root operations</td><td>CLI only</td></tr><tr><td>TOTP MFA</td><td>{{'Enabled' if mfa else 'Not enrolled'}}</td></tr><tr><td>Multi-user RBAC</td><td>Owner / Admin / Operator / Viewer</td></tr></table></div>
