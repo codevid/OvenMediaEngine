@@ -12,7 +12,7 @@ BASE = Path('/var/lib/omnix-gostream')
 ETC = Path('/etc/omnix-gostream')
 AUTHDB=BASE/'auth'/'sessions.sqlite3'
 app.config.update(SESSION_COOKIE_NAME='gostream_session',SESSION_COOKIE_SECURE=True,SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE='Strict',SESSION_COOKIE_PATH='/manager/',PERMANENT_SESSION_LIFETIME=datetime.timedelta(hours=8))
-# Existing installations must run the RC13 updater before starting this app.
+# Existing installations must run the RC14 updater before starting this app.
 def configure_secret():
     app.secret_key=(ETC/'session.key').read_bytes()
 def db():
@@ -25,13 +25,13 @@ def account_tables(c):
     c.execute('CREATE TABLE IF NOT EXISTS accounts (username TEXT PRIMARY KEY,password TEXT NOT NULL,role TEXT NOT NULL,enabled INTEGER NOT NULL,revision INTEGER NOT NULL DEFAULT 1)')
     c.execute('CREATE TABLE IF NOT EXISTS session_accounts (digest TEXT PRIMARY KEY,username TEXT NOT NULL,revision INTEGER NOT NULL)')
 ROLES=('owner','admin','operator','viewer')
-VIEW_PAGES=set('dashboard monitor engine history hosts apps streams detail player multiview capacity'.split())
+VIEW_PAGES=set('account dashboard monitor engine history hosts apps streams detail player multiview capacity'.split())
 OP_PAGES=VIEW_PAGES|set('profiles abr recording ai'.split())
 ADMIN_PAGES=OP_PAGES|set('llhls webrtc rtsp srt targets network protocols xml expert origin security ssl backups settings audit'.split())
 def page_allowed(role,page):
     return role=='owner' or page in {'admin':ADMIN_PAGES,'operator':OP_PAGES,'viewer':VIEW_PAGES}.get(role,set())
 def route_allowed(role,path):
-    common={'/manager/','/manager/metrics','/manager/ui.js','/manager/report.csv','/manager/player/ovenplayer.js','/manager/player/hls.js','/manager/player/control.js','/manager/logout','/manager/language'}
+    common={'/manager/','/manager/metrics','/manager/ui.js','/manager/report.csv','/manager/player/ovenplayer.js','/manager/player/hls.js','/manager/player/control.js','/manager/logout','/manager/language','/manager/password','/manager/revoke-sessions'}
     op=common|{'/manager/media-profile','/manager/record-action','/manager/ai/analyze'}
     admin=op|{'/manager/expert-plan','/manager/draft','/manager/audit.csv','/manager/push-action'}
     return role=='owner' or path in {'admin':admin,'operator':op,'viewer':common}.get(role,set())
@@ -82,9 +82,12 @@ def audit(event):
     try:
         with db() as c:
             c.execute('CREATE TABLE IF NOT EXISTS audit_events (id INTEGER PRIMARY KEY,ts INTEGER,event TEXT)')
-            c.execute('INSERT INTO audit_events(ts,event) VALUES (?,?)',(int(time.time()),event))
+            c.execute('CREATE TABLE IF NOT EXISTS audit_actors (event_id INTEGER PRIMARY KEY,actor TEXT NOT NULL)')
+            cursor=c.execute('INSERT INTO audit_events(ts,event) VALUES (?,?)',(int(time.time()),event))
+            c.execute('INSERT INTO audit_actors VALUES (?,?)',(cursor.lastrowid,getattr(g,'username','anonymous') if has_request_context() else 'system'))
             c.execute('DELETE FROM audit_events WHERE ts<?',(int(time.time())-90*86400,))
             c.execute('DELETE FROM audit_events WHERE id <= (SELECT max(id)-10000 FROM audit_events)')
+            c.execute('DELETE FROM audit_actors WHERE event_id NOT IN (SELECT id FROM audit_events)')
     except sqlite3.Error:
         logging.getLogger('gunicorn.error').warning('Audit database unavailable')
 
@@ -92,8 +95,110 @@ def audit_rows():
     try:
         with db() as c:
             c.execute('CREATE TABLE IF NOT EXISTS audit_events (id INTEGER PRIMARY KEY,ts INTEGER,event TEXT)')
-            return [{'time':datetime.datetime.fromtimestamp(t,datetime.timezone.utc).isoformat(timespec='seconds'),'event':e} for t,e in c.execute('SELECT ts,event FROM audit_events WHERE ts>=? ORDER BY id DESC LIMIT 200',(int(time.time())-90*86400,))]
+            c.execute('CREATE TABLE IF NOT EXISTS audit_actors (event_id INTEGER PRIMARY KEY,actor TEXT NOT NULL)')
+            return [{'time':datetime.datetime.fromtimestamp(t,datetime.timezone.utc).isoformat(timespec='seconds'),'event':e,'actor':actor} for t,e,actor in c.execute("SELECT ts,event,COALESCE(actor,'legacy') FROM audit_events LEFT JOIN audit_actors ON event_id=id WHERE ts>=? ORDER BY id DESC LIMIT 200",(int(time.time())-90*86400,))]
     except sqlite3.Error: return []
+
+def asset_table(c):
+    c.execute('CREATE TABLE IF NOT EXISTS brand_assets (kind TEXT PRIMARY KEY,content BLOB NOT NULL)')
+def brand_asset_exists(kind):
+    try:
+        with db() as c:
+            asset_table(c)
+            return c.execute('SELECT 1 FROM brand_assets WHERE kind=?',(kind,)).fetchone() is not None
+    except sqlite3.Error: return False
+@app.get('/manager/brand/<kind>.png')
+def brand_asset(kind):
+    if kind not in ('logo','favicon'): abort(404)
+    with db() as c:
+        asset_table(c)
+        row=c.execute('SELECT content FROM brand_assets WHERE kind=?',(kind,)).fetchone()
+    if not row: abort(404)
+    return Response(row[0],mimetype='image/png')
+def validate_png(raw,kind):
+    # Small bounded raster only. Reject SVG, executable uploads and malformed chunk boundaries.
+    import zlib
+    if kind not in ('logo','favicon') or not 45<=len(raw)<=8192 or raw[:8]!=b'\\x89PNG\\r\\n\\x1a\\n': raise ValueError('PNG required')
+    pos=8; seen=[]; compressed=bytearray(); width=height=0
+    while pos<len(raw):
+        if pos+12>len(raw): raise ValueError('Truncated PNG')
+        n=struct.unpack('>I',raw[pos:pos+4])[0]
+        tag=raw[pos+4:pos+8]; end=pos+12+n
+        if end>len(raw) or tag not in (b'IHDR',b'IDAT',b'IEND'): raise ValueError('Only minimal RGB/RGBA PNG supported')
+        data=raw[pos+8:pos+8+n]
+        if zlib.crc32(tag+data)&0xffffffff!=struct.unpack('>I',raw[end-4:end])[0]: raise ValueError('CRC mismatch')
+        if tag==b'IHDR':
+            if seen or n!=13: raise ValueError('Invalid header')
+            width,height,depth,color,comp,filt,interlace=struct.unpack('>IIBBBBB',data)
+            limit=128 if kind=='favicon' else 512
+            if not 1<=width<=limit or not 1<=height<=limit or depth!=8 or color not in (2,6) or any((comp,filt,interlace)): raise ValueError('Invalid dimensions or format')
+            stride=width*(3 if color==2 else 4)+1
+        elif tag==b'IDAT':
+            if not seen or seen[-1] not in (b'IHDR',b'IDAT'): raise ValueError('Invalid chunk order')
+            compressed.extend(data)
+        else:
+            if n or not seen or seen[-1]!=b'IDAT' or end!=len(raw): raise ValueError('Invalid end')
+        seen.append(tag);pos=end
+    if not seen or seen[-1]!=b'IEND': raise ValueError('Missing end')
+    try:
+        decoder=zlib.decompressobj()
+        pixels=decoder.decompress(bytes(compressed),stride*height+1)
+        if len(pixels)!=stride*height or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail or any(pixels[i]>4 for i in range(0,len(pixels),stride)): raise ValueError('Invalid image data')
+    except zlib.error as e: raise ValueError('Invalid image data') from e
+    return raw
+
+@app.post('/manager/brand-upload')
+def brand_upload():
+    kind=request.form.get('kind','')
+    if kind not in ('logo','favicon'): abort(400)
+    with db() as c:
+        asset_table(c)
+        if request.form.get('action')=='remove': c.execute('DELETE FROM brand_assets WHERE kind=?',(kind,))
+        else:
+            f=request.files.get('image')
+            if not f: abort(400)
+            try: raw=validate_png(f.read(8193),kind)
+            except ValueError: abort(400)
+            c.execute('INSERT OR REPLACE INTO brand_assets VALUES (?,?)',(kind,raw))
+    audit('branding_asset_updated')
+    return redirect('/manager/?page=branding',code=303)
+
+@app.post('/manager/revoke-sessions')
+def revoke_sessions():
+    with db() as c:
+        account_tables(c)
+        c.execute('DELETE FROM sessions WHERE digest IN (SELECT digest FROM session_accounts WHERE username=?)',(g.username,))
+        c.execute('DELETE FROM session_accounts WHERE username=?',(g.username,))
+    audit('sessions_revoked')
+    session.clear()
+    return redirect('/manager/login',code=303)
+
+@app.post('/manager/password')
+def change_password():
+    if g.username=='admin': abort(403)
+    old=request.form.get('old','');new=request.form.get('new','')
+    if not 16<=len(new)<=128 or len(old)>256 or new!=request.form.get('confirm','') or old==new: abort(400)
+    now=int(time.time())
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        c.execute('DELETE FROM attempts WHERE at<?',(now-60,))
+        if c.execute('SELECT count(*) FROM attempts').fetchone()[0]>=10: abort(429)
+        c.execute('INSERT INTO attempts VALUES (?)',(now,))
+    with db() as c:
+        account_tables(c)
+        row=c.execute('SELECT password,revision,enabled FROM accounts WHERE username=?',(g.username,)).fetchone()
+    if not row or row[2]!=1 or not check_password_hash(row[0],old):
+        audit('password_change_failed')
+        abort(403)
+    ph=generate_password_hash(new,method='pbkdf2:sha256:600000')
+    with db() as c:
+        result=c.execute('UPDATE accounts SET password=?,revision=revision+1 WHERE username=? AND revision=? AND enabled=1',(ph,g.username,row[1]))
+        if result.rowcount!=1: abort(409)
+        c.execute('DELETE FROM sessions WHERE digest IN (SELECT digest FROM session_accounts WHERE username=?)',(g.username,))
+        c.execute('DELETE FROM session_accounts WHERE username=?',(g.username,))
+    audit('password_changed')
+    session.clear()
+    return redirect('/manager/login',code=303)
 
 def validate_brand(data):
     name=data.get('name','').strip()
@@ -123,13 +228,13 @@ def save_branding():
 @app.get('/manager/audit.csv')
 def audit_export():
     out=io.StringIO()
-    writer=csv.DictWriter(out,fieldnames=['time','event'])
+    writer=csv.DictWriter(out,fieldnames=['time','event','actor'])
     writer.writeheader()
     writer.writerows(audit_rows())
     audit('audit_export')
     return Response(out.getvalue(),mimetype='text/csv',headers={'Content-Disposition':'attachment; filename="gostream-audit.csv"'})
 
-TH_NAV={'users':'จัดการผู้ใช้งาน','multiview':'มอนิเตอร์หลายสตรีม','Overview':'ภาพรวม','Streaming':'สตรีมมิง','Configuration':'การตั้งค่า','Administration':'การบริหารระบบ','dashboard':'แดชบอร์ด','monitor':'ตรวจสอบเซิร์ฟเวอร์','engine':'Docker Engine','history':'รายงานย้อนหลัง','hosts':'โฮสต์เสมือน','apps':'แอปพลิเคชัน','streams':'สตรีมขาเข้า','detail':'รายละเอียดสตรีม','player':'ลิงก์เล่นวิดีโอ','profiles':'โปรไฟล์เข้ารหัส','abr':'ปรับบิตเรต','llhls':'ตั้งค่า LLHLS','webrtc':'ตั้งค่า WebRTC','rtsp':'กล้อง RTSP','srt':'ตั้งค่า SRT','recording':'การบันทึก','targets':'ส่งต่อสตรีม','network':'เครือข่ายและพอร์ต','protocols':'โปรโตคอล','capacity':'วางแผนความจุ','xml':'ตรวจสอบ XML','expert':'ปรับแต่งขั้นสูง','origin':'Origin / Edge','security':'ความปลอดภัย','ssl':'จัดการ SSL','backups':'สำรองและกู้คืน','ai':'Local AI','settings':'ตั้งค่าระบบ','branding':'แบรนด์แพลตฟอร์ม','audit':'ประวัติเหตุการณ์'}
+TH_NAV={'account':'บัญชีของฉัน','users':'จัดการผู้ใช้งาน','multiview':'มอนิเตอร์หลายสตรีม','Overview':'ภาพรวม','Streaming':'สตรีมมิง','Configuration':'การตั้งค่า','Administration':'การบริหารระบบ','dashboard':'แดชบอร์ด','monitor':'ตรวจสอบเซิร์ฟเวอร์','engine':'Docker Engine','history':'รายงานย้อนหลัง','hosts':'โฮสต์เสมือน','apps':'แอปพลิเคชัน','streams':'สตรีมขาเข้า','detail':'รายละเอียดสตรีม','player':'ลิงก์เล่นวิดีโอ','profiles':'โปรไฟล์เข้ารหัส','abr':'ปรับบิตเรต','llhls':'ตั้งค่า LLHLS','webrtc':'ตั้งค่า WebRTC','rtsp':'กล้อง RTSP','srt':'ตั้งค่า SRT','recording':'การบันทึก','targets':'ส่งต่อสตรีม','network':'เครือข่ายและพอร์ต','protocols':'โปรโตคอล','capacity':'วางแผนความจุ','xml':'ตรวจสอบ XML','expert':'ปรับแต่งขั้นสูง','origin':'Origin / Edge','security':'ความปลอดภัย','ssl':'จัดการ SSL','backups':'สำรองและกู้คืน','ai':'Local AI','settings':'ตั้งค่าระบบ','branding':'แบรนด์แพลตฟอร์ม','audit':'ประวัติเหตุการณ์'}
 @app.post('/manager/language')
 def set_language():
     lang=request.form.get('lang','')
@@ -184,6 +289,7 @@ def read_json(path):
 
 @app.before_request
 def auth():
+    if request.path in ('/manager/brand/logo.png','/manager/brand/favicon.png') and request.method in ('GET','HEAD'): return
     if request.path=='/manager/login':
         if request.method=='POST' and not csrf_valid():
             expected=(ETC/'origin').read_text().strip()
@@ -199,7 +305,7 @@ def auth():
     if request.path=='/manager/' and not page_allowed(g.role,request.args.get('page','dashboard')): abort(403)
     if request.method not in ('GET','HEAD') and not csrf_valid(): abort(403)
 
-LOGIN = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Omnix GoStream | Sign in</title><style>body{margin:0;background:#eaf3fb;font:15px system-ui;color:#244b70;display:grid;place-items:center;min-height:100vh}main{background:white;width:min(390px,86vw);padding:32px;border-radius:18px;box-shadow:0 12px 50px #326da322}h1{font-size:25px;color:#286ca6}label{display:block;margin:16px 0}input{box-sizing:border-box;width:100%;padding:12px;margin-top:6px;border:1px solid #c3d9ec;border-radius:8px;font:inherit}button{width:100%;background:#337fb8;color:white;border:0;border-radius:8px;padding:13px;font:inherit}small{color:#607c96}</style><main><h1>◈ {{brand.name}}</h1><p>Enterprise Management Console · RC13</p>{% if error %}<p role="alert">{{error}}</p>{% endif %}<form method="post" action="/manager/login"><input type="hidden" name="csrf" value="{{csrf}}"><label>Username<input name="username" autocomplete="username" required maxlength="64"></label><label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="256"></label>{% if mfa %}<label>Owner authenticator code (if applicable)<input name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6"></label>{% endif %}<button>Sign in</button></form><p><small>Authorized administrators only · HTTPS</small></p></main></html>"""
+LOGIN = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{brand.name}} | Sign in</title>{% if favicon %}<link rel="icon" type="image/png" href="/manager/brand/favicon.png">{% endif %}<style>body{margin:0;background:#eaf3fb;font:15px system-ui;color:#244b70;display:grid;place-items:center;min-height:100vh}main{background:white;width:min(390px,86vw);padding:32px;border-radius:18px;box-shadow:0 12px 50px #326da322}h1{font-size:25px;color:#286ca6}label{display:block;margin:16px 0}input{box-sizing:border-box;width:100%;padding:12px;margin-top:6px;border:1px solid #c3d9ec;border-radius:8px;font:inherit}button{width:100%;background:#337fb8;color:white;border:0;border-radius:8px;padding:13px;font:inherit}small{color:#607c96}</style><main>{% if logo %}<img src="/manager/brand/logo.png" alt="Logo" style="max-width:180px;max-height:80px">{% endif %}<h1>{{brand.name}}</h1><p>Enterprise Management Console · RC14</p>{% if error %}<p role="alert">{{error}}</p>{% endif %}<form method="post" action="/manager/login"><input type="hidden" name="csrf" value="{{csrf}}"><label>Username<input name="username" autocomplete="username" required maxlength="64"></label><label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="256"></label>{% if mfa %}<label>Owner authenticator code (if applicable)<input name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6"></label>{% endif %}<button>Sign in</button></form><p><small>Authorized administrators only · HTTPS</small></p></main></html>"""
 
 @app.route('/manager/login',methods=['GET','POST'])
 def login():
@@ -209,7 +315,7 @@ def login():
         if not session.get('csrf'):
             session.clear()
             session['csrf']=secrets.token_urlsafe(32)
-        return render_template_string(LOGIN,brand=branding(),csrf=session['csrf'],mfa=mfa,error='')
+        return render_template_string(LOGIN,brand=branding(),logo=brand_asset_exists('logo'),favicon=brand_asset_exists('favicon'),csrf=session['csrf'],mfa=mfa,error='')
     now=int(time.time())
     with db() as c:
         c.execute('BEGIN IMMEDIATE')
@@ -217,7 +323,7 @@ def login():
         if c.execute('SELECT count(*) FROM attempts').fetchone()[0]>=10:
             c.rollback()
             audit('login_throttled')
-            return render_template_string(LOGIN,brand=branding(),csrf=session['csrf'],mfa=mfa,error='Too many attempts. Try again in one minute.'),429
+            return render_template_string(LOGIN,brand=branding(),logo=brand_asset_exists('logo'),favicon=brand_asset_exists('favicon'),csrf=session['csrf'],mfa=mfa,error='Too many attempts. Try again in one minute.'),429
         c.execute('INSERT INTO attempts VALUES (?)',(now,))
         c.commit()
     password=request.form.get('password','')
@@ -242,7 +348,7 @@ def login():
                 except sqlite3.IntegrityError: valid=False
     if not valid:
         audit('login_failed')
-        return render_template_string(LOGIN,brand=branding(),csrf=session['csrf'],mfa=mfa,error='Invalid credentials or authenticator code.'),401
+        return render_template_string(LOGIN,brand=branding(),logo=brand_asset_exists('logo'),favicon=brand_asset_exists('favicon'),csrf=session['csrf'],mfa=mfa,error='Invalid credentials or authenticator code.'),401
     sid=secrets.token_urlsafe(32)
     with db() as c:
         c.execute('DELETE FROM sessions WHERE expires<=?',(now,))
@@ -273,12 +379,12 @@ def headers(response):
     response.headers['X-Content-Type-Options']='nosniff'
     response.headers['X-Frame-Options']='DENY'
     response.headers['Referrer-Policy']='same-origin'
-    response.headers['Content-Security-Policy']="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; media-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    response.headers['Content-Security-Policy']="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; media-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
     # Permit media only from the explicitly configured HTTPS origin on the media port.
     if request.path=='/manager/' and request.args.get('page') in ('player','multiview'):
         origin=(ETC/'origin').read_text().strip()
         if re.fullmatch(r'https://[A-Za-z0-9.-]+',origin):
-            response.headers['Content-Security-Policy']=response.headers['Content-Security-Policy'].replace("media-src 'self'","media-src 'self' blob: "+origin+":3334").replace("connect-src 'self'","connect-src 'self' "+origin+":3334 "+origin.replace('https://','wss://',1)+":3334").replace("form-action 'self'","worker-src 'self' blob:; img-src 'self' data: blob:; form-action 'self'")
+            response.headers['Content-Security-Policy']=response.headers['Content-Security-Policy'].replace("media-src 'self'","media-src 'self' blob: "+origin+":3334").replace("connect-src 'self'","connect-src 'self' "+origin+":3334 "+origin.replace('https://','wss://',1)+":3334").replace("img-src 'self'","img-src 'self' data: blob:").replace("form-action 'self'","worker-src 'self' blob:; form-action 'self'")
     return response
 
 def metrics():
@@ -307,7 +413,7 @@ PAGES = {
  'Overview': [('dashboard','Dashboard'),('monitor','Server Monitor'),('engine','Docker Engine'),('history','Historical Reports')],
  'Streaming': [('hosts','Virtual Hosts'),('apps','Applications'),('streams','Incoming Streams'),('detail','Stream Details'),('player','Live Playback'),('multiview','Multi-view Monitor'),('profiles','Encoding Profiles'),('abr','Adaptive Bitrate'),('llhls','LLHLS Settings'),('webrtc','WebRTC Settings'),('rtsp','RTSP Camera Pull'),('srt','SRT Settings'),('recording','Recording'),('targets','Restreaming')],
  'Configuration': [('network','Network & Ports'),('protocols','Protocol Manager'),('capacity','Capacity Planning'),('xml','Configuration Integrity'),('expert','Expert Tuning'),('origin','Origin / Edge')],
- 'Administration': [('security','Security'),('ssl','SSL Management'),('backups','Backup & Restore'),('ai','Local AI'),('settings','System Settings'),('users','User Management'),('branding','Platform Branding'),('audit','Audit Trail')]
+ 'Administration': [('security','Security'),('ssl','SSL Management'),('backups','Backup & Restore'),('ai','Local AI'),('settings','System Settings'),('account','My Account'),('users','User Management'),('branding','Platform Branding'),('audit','Audit Trail')]
 }
 def list_names(value):
     return [x for x in value[:50] if isinstance(x,str) and 0<len(x)<=128 and re.fullmatch(r'[A-Za-z0-9_.-]+',x) and x not in ('.','..')] if isinstance(value,list) else []
@@ -748,7 +854,7 @@ def index():
         else: playback=playback[:channels]
     lang=session.get('lang','en')
     localized={TH_NAV.get(group,group) if lang=='th' else group:[(k,TH_NAV.get(k,v) if lang=='th' else v) for k,v in items if page_allowed(g.role,k)] for group,items in PAGES.items()}
-    return render_template_string(PAGE, target_rows=target_rows, push_tasks=push_tasks, push_status=push_status, channels=channels, player_ready=player_ready(), current_role=g.role, current_user=g.username, users=accounts_list() if page=='users' else [], playback=playback, brand=branding(), lang=lang, events=audit_rows() if page=='audit' else [], history=history, record_enabled=record_enabled, record_rows=record_rows, record_streams=record_streams, record_status=record_status, rh=rh, ra=ra, days=days, ai_ready=(ETC/'local-ai.json').is_file(), page=page, title=TH_NAV.get(page,labels[page]) if lang=='th' else labels[page], pages=localized, metrics=metrics(), snapshot=snapshot, fields=snapshot.get('llhls',{'segment':3,'chunk':0.5,'count':3}),csrf=session['csrf'],mfa=(ETC/'totp.secret').exists(),inventory=inventory,stream=stream,detail=detail,stats=stats,names=list_names(inventory),host=host,application=application,cert=cert_status() if page=='ssl' else {},origin=(ETC/'origin').read_text().strip())
+    return render_template_string(PAGE, target_rows=target_rows, push_tasks=push_tasks, push_status=push_status, channels=channels, player_ready=player_ready(), logo=brand_asset_exists('logo'), favicon=brand_asset_exists('favicon'), current_role=g.role, current_user=g.username, users=accounts_list() if page=='users' else [], playback=playback, brand=branding(), lang=lang, events=audit_rows() if page=='audit' else [], history=history, record_enabled=record_enabled, record_rows=record_rows, record_streams=record_streams, record_status=record_status, rh=rh, ra=ra, days=days, ai_ready=(ETC/'local-ai.json').is_file(), page=page, title=TH_NAV.get(page,labels[page]) if lang=='th' else labels[page], pages=localized, metrics=metrics(), snapshot=snapshot, fields=snapshot.get('llhls',{'segment':3,'chunk':0.5,'count':3}),csrf=session['csrf'],mfa=(ETC/'totp.secret').exists(),inventory=inventory,stream=stream,detail=detail,stats=stats,names=list_names(inventory),host=host,application=application,cert=cert_status() if page=='ssl' else {},origin=(ETC/'origin').read_text().strip())
 
 @app.post('/manager/draft')
 def draft():
@@ -765,9 +871,9 @@ def ui_script():
     return Response(JS,mimetype='application/javascript')
 
 PAGE = r"""<!doctype html>
-<html lang="{{lang}}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{title}} | {{brand.name}}</title><style>
+<html lang="{{lang}}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{title}} | {{brand.name}}</title>{% if favicon %}<link rel="icon" type="image/png" href="/manager/brand/favicon.png">{% endif %}<style>
 :root{--ink:#173754;--muted:#647e96;--blue:#2875b5;--border:#dce8f3;--bg:#f2f7fc}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px system-ui,sans-serif}a{color:var(--blue);text-decoration:none}header{height:74px;background:#fff;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;padding:0 28px;position:sticky;top:0;z-index:2}.brand{font-size:24px;font-weight:800;letter-spacing:-1px;color:#205d92}.brand span{color:#75b5e3}.sub{font-size:10px;letter-spacing:1.3px;color:var(--muted)}.shell{display:grid;grid-template-columns:244px minmax(0,1fr);min-height:calc(100vh - 74px)}aside{background:#e8f1fa;border-right:1px solid var(--border);padding:18px 12px}aside h4{font-size:10px;text-transform:uppercase;letter-spacing:1.5px;color:#718da6;margin:21px 12px 8px}aside a{display:block;padding:10px 13px;border-radius:8px;color:#365a79;margin:2px 0}aside a.active,aside a:hover{background:#cce3f8;color:#185c93;font-weight:700}main{padding:28px;max-width:1500px;width:100%;margin:0 auto}h1{font-size:30px;letter-spacing:-.8px;margin:6px 0}h2{font-size:17px;margin:0 0 16px}p{line-height:1.65}.muted,small{color:var(--muted)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px;margin:24px 0}.tile,.panel{background:white;border:1px solid var(--border);border-radius:14px;padding:22px;box-shadow:0 3px 12px #366b9610}.tile strong{display:block;font-size:28px;color:#276ca4;margin-top:9px;font-variant-numeric:tabular-nums}.panel{margin:18px 0}.pill{display:inline-block;background:#e4f3ec;color:#217957;border-radius:20px;padding:7px 13px;font-size:12px}.notice{background:#edf5fd;border-left:3px solid #79aed9;padding:14px;border-radius:6px;line-height:1.6}table{border-collapse:collapse;width:100%}td,th{padding:13px 8px;text-align:left;border-bottom:1px solid #e7eef5;overflow-wrap:anywhere}th{color:var(--muted);font-size:12px}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px monospace;background:#f3f7fc;padding:14px;border-radius:8px}label{display:block;margin:12px 0;color:#365b7c}input,select{display:block;width:100%;max-width:480px;padding:11px;margin-top:6px;border:1px solid #b9d0e5;border-radius:8px;background:#fbfdff;font:inherit;color:var(--ink)}button,.button{display:inline-block;border:0;border-radius:8px;padding:11px 17px;background:#307bb6;color:white;font:inherit;cursor:pointer}.cores{display:grid;grid-template-columns:repeat(auto-fit,minmax(68px,1fr));gap:8px}.core{background:#e7f1fa;border-radius:6px;padding:10px;text-align:center;font-size:12px}.core b{display:block;margin-top:5px}.meter{height:8px;background:#dceaf6;border-radius:10px;overflow:hidden;margin-top:6px}.meter i{display:block;height:100%;background:#6ca9d8}.split{display:grid;grid-template-columns:1fr 1fr;gap:16px}.split .panel{margin:0}footer{color:var(--muted);font-size:12px;margin:28px 0} @media(max-width:800px){.shell{grid-template-columns:1fr}aside{display:flex;overflow:auto;gap:6px;padding:8px}aside h4{display:none}aside a{white-space:nowrap}main{padding:16px}.split{grid-template-columns:1fr}header{padding:0 15px}.brand{font-size:20px}}
-</style></head><body><header><div><div class="brand">◈ {{brand.name}}</div><div class="sub">{{brand.subtitle}}</div></div><div><form action="/manager/language" method="post" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><button name="lang" value="{{'en' if lang=='th' else 'th'}}" style="padding:7px">{{'EN' if lang=='th' else 'ไทย'}}</button></form> <span class="pill">{{current_user}} · {{current_role}}</span> <small>RC13</small><form action="/manager/logout" method="post" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><button style="padding:7px 12px;margin-left:8px">Sign out</button></form></div></header><div class="shell"><aside>{% for group,items in pages.items() %}<h4>{{group}}</h4>{% for key,label in items %}<a class="{{'active' if page==key else ''}}" href="/manager/?page={{key}}">{{label}}</a>{% endfor %}{% endfor %}</aside><main><small>Management Console / {{title}}</small><h1>{{title}}</h1><p class="muted">Engine management · {{origin}} · OME compatibility 0.20.0</p>
+</style></head><body><header><div><div class="brand">{% if logo %}<img src="/manager/brand/logo.png" alt="Logo" style="max-width:90px;max-height:40px;vertical-align:middle">{% endif %} {{brand.name}}</div><div class="sub">{{brand.subtitle}}</div></div><div><form action="/manager/language" method="post" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><button name="lang" value="{{'en' if lang=='th' else 'th'}}" style="padding:7px">{{'EN' if lang=='th' else 'ไทย'}}</button></form> <span class="pill">{{current_user}} · {{current_role}}</span> <small>RC14</small><form action="/manager/logout" method="post" style="display:inline"><input type="hidden" name="csrf" value="{{csrf}}"><button style="padding:7px 12px;margin-left:8px">Sign out</button></form></div></header><div class="shell"><aside>{% for group,items in pages.items() %}<h4>{{group}}</h4>{% for key,label in items %}<a class="{{'active' if page==key else ''}}" href="/manager/?page={{key}}">{{label}}</a>{% endfor %}{% endfor %}</aside><main><small>Management Console / {{title}}</small><h1>{{title}}</h1><p class="muted">Engine management · {{origin}} · OME compatibility 0.20.0</p>
 {% if page in ('dashboard','monitor') %}
 <div class="grid">{% for k,v in metrics.items() %}<div class="tile"><small>{{k}}</small><strong>{{v}}</strong></div>{% endfor %}</div>
 <div class="split"><div class="panel"><h2>Engine status</h2><p><span class="pill">{{'Running (snapshot)' if snapshot.get('running') else 'Unknown / stopped'}}</span></p><p>Network: {{snapshot.get('network','Unknown')}}</p><p>Restart count: {{snapshot.get('restart_count','Unknown')}}</p><small>Snapshot refreshed by systemd timer</small></div><div class="panel"><h2>Streaming configuration</h2><table>{% for k,v in fields.items() %}<tr><td>{{k}}</td><td>{{v}}</td></tr>{% endfor %}</table><p><a href="/manager/?page=llhls">Configure LLHLS</a></p></div></div>
@@ -775,7 +881,7 @@ PAGE = r"""<!doctype html>
 {% elif page=='expert' %}<div class="panel"><h2>Expert configuration workspace</h2><p class="notice">Edit bounded LLHLS settings and download a hash-bound maintenance draft. No engine restart is triggered by the browser.</p><form action="/manager/expert-plan" method="post"><input type="hidden" name="csrf" value="{{csrf}}">{% for k,v in fields.items() %}<label>{{k}}<input required name="{{k}}" type="number" step="{{'0.1' if k=='chunk' else '1'}}" value="{{v}}"></label>{% endfor %}<button>Export maintenance draft</button></form></div><div class="panel"><h2>CPU and worker policy</h2><table><tr><td>Logical CPU</td><td>{{metrics.get('CPU logical')}}</td></tr><tr><td>Worker count</td><td>Engine defaults — not changed</td></tr><tr><td>GPU acceleration</td><td>Not verified</td></tr></table><p><a href="/manager/?page=monitor">Inspect live CPU and network</a></p><p>Benchmark worker counts and transcoding in staging before applying. No automatic tuning.</p></div>
 {% elif page=='webrtc' %}<div class="panel"><h2>WebRTC deployment baseline</h2><table><tr><td>Signaling TCP</td><td>3333</td></tr><tr><td>TLS TCP</td><td>3334</td></tr><tr><td>ICE UDP</td><td>10000–10010</td></tr></table><p class="notice">Original discovery values, not a live XML read. Verify public ICE address and firewall before changing ports.</p><p><a href="/manager/?page=player">Playback URL reference</a></p></div>
 {% elif page=='rtsp' %}<div class="panel"><h2>RTSP source onboarding</h2><p class="notice">This release does not send arbitrary camera URLs to the engine. Configure an approved camera subnet and credentials outside the web console, enable the RTSP pull provider in staging, and verify the API and network policy before activation.</p><table><tr><td>Transport</td><td>RTSP over TCP preferred for initial test</td></tr><tr><td>Credentials</td><td>Do not paste into the public console</td></tr><tr><td>Output</td><td>Verify H.264 and compatible audio</td></tr></table><p><a href="/manager/?page=streams">Inspect active streams</a></p></div>
-{% elif page=='srt' %}<div class="panel"><h2>SRT ingest planning</h2><p class="notice">SRT is not enabled by RC13. The following values are proposed staging parameters, not current configuration.</p><table><tr><td>UDP port</td><td>9999 (verify availability)</td></tr><tr><td>Latency</td><td>Measure RTT and loss before tuning</td></tr><tr><td>Encryption</td><td>Configure a private passphrase on supported endpoints</td></tr></table><p>Confirm OME 0.20.0 provider schema and sender interoperability before enabling.</p></div>
+{% elif page=='srt' %}<div class="panel"><h2>SRT ingest planning</h2><p class="notice">SRT is not enabled by RC14. The following values are proposed staging parameters, not current configuration.</p><table><tr><td>UDP port</td><td>9999 (verify availability)</td></tr><tr><td>Latency</td><td>Measure RTT and loss before tuning</td></tr><tr><td>Encryption</td><td>Configure a private passphrase on supported endpoints</td></tr></table><p>Confirm OME 0.20.0 provider schema and sender interoperability before enabling.</p></div>
 {% elif page=='origin' %}<div class="panel"><h2>Origin / Edge topology</h2><table><tr><td>Current server type (snapshot)</td><td>{{snapshot.get('server_type','Unknown')}}</td></tr><tr><td>Edge nodes</td><td>Not discovered</td></tr></table><p class="notice">This release does not provision edge nodes. Establish private origin-to-edge connectivity and validate OVT configuration before scaling.</p><p><a href="/manager/?page=capacity">Estimate egress bandwidth</a></p></div>
 {% elif page=='engine' or page=='xml' %}<div class="panel"><h2>Verified configuration snapshot</h2><pre>{{snapshot|tojson(indent=2)}}</pre><p>Read-only snapshot. No raw secrets or Docker socket exposed.</p><p>Check freshness against the server file before applying a draft.</p><pre>sudo sha256sum /opt/ovenmediaengine/conf/Server.xml</pre><p><a href="/manager/?page=expert">Expert configuration workspace</a></p></div>
 {% elif page in ('hosts','apps','streams') %}<div class="panel"><h2>OME REST inventory</h2>{% if inventory is string %}<div class="notice">{{inventory}} — API must be enabled and isolated by an administrator. No simulated data.</div>{% else %}<table><tr><th>Name</th><th>Action</th></tr>{% for name in names %}<tr><td>{{name}}</td><td>{% if not host %}<a href="/manager/?page=apps&host={{name|urlencode}}">Applications</a>{% elif not application %}<a href="/manager/?page=streams&host={{host|urlencode}}&app={{name|urlencode}}">Streams</a>{% else %}<a href="/manager/?page=detail&host={{host|urlencode}}&app={{application|urlencode}}&stream={{name|urlencode}}">Inspect stream</a>{% endif %}</td></tr>{% else %}<tr><td colspan="2">No inventory returned</td></tr>{% endfor %}</table>{% endif %}<p><a href="/manager/?page=hosts">Browse from virtual hosts</a></p></div>
@@ -791,14 +897,15 @@ PAGE = r"""<!doctype html>
 {% elif page=='history' %}<div class="panel"><h2>Historical host telemetry</h2><p>One-second samples collected approximately every minute. Hourly buckets for 1 day, UTC daily buckets for longer periods. Not continuous utilization or viewer statistics.</p><p>{% for d in [1,7,30,90] %}<a class="button" href="/manager/?page=history&days={{d}}">{{d}} days</a> {% endfor %}</p><p><a href="/manager/report.csv?days={{days}}">Export CSV</a></p><div style="overflow:auto"><table><tr><th>UTC bucket (epoch)</th><th>Samples</th><th>Avg CPU %</th><th>Peak sampled CPU %</th><th>Steal %</th><th>RAM %</th><th>Disk %</th><th>RX Mbps</th><th>TX Mbps</th></tr>{% for row in history %}<tr>{% for key in ['ts','samples','cpu','peak_cpu','steal','ram','disk','rx','tx'] %}<td>{{row[key] if row[key] is not none else '—'}}</td>{% endfor %}</tr>{% else %}<tr><td colspan="9">Awaiting collector data or database unavailable</td></tr>{% endfor %}</table></div></div>
 {% elif page=='ai' %}<div class="panel"><h2>Local AI Performance Advisor</h2><p class="notice">Advisory only. Sends aggregated numeric host telemetry for the last 24 hours to a root-configured private IPv4 endpoint. No logs, credentials, stream URLs or shell execution.</p><p>Configuration: {{'Present — verify connectivity' if ai_ready else 'Not configured'}}</p><form method="post" action="/manager/ai/analyze"><input type="hidden" name="csrf" value="{{csrf}}"><button {{'disabled' if not ai_ready else ''}}>Analyze performance in Thai</button></form><p>AI output may be inaccurate. Validate recommendations independently.</p></div>
 {% elif page=='users' %}<div class="panel"><h2>User management</h2><p class="notice">The original admin account is the protected owner. Additional accounts do not inherit owner MFA. Role changes, disable and password reset revoke existing sessions.</p><form method="post" action="/manager/users"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="action" value="create"><label>Username<input name="username" required pattern="[a-z][a-z0-9_.-]{2,31}" maxlength="32"></label><label>Initial password<input name="password" type="password" required minlength="16" maxlength="128" autocomplete="new-password"></label><label>Role<select name="role"><option>viewer</option><option>operator</option><option>admin</option></select></label><button>Create account</button></form></div><div class="panel"><h2>Accounts</h2>{% for u in users %}<div class="panel"><strong>{{u.username}} · {{u.role}} · {{'Enabled' if u.enabled else 'Disabled'}}</strong>{% if u.role!='owner' %}<form method="post" action="/manager/users"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="username" value="{{u.username}}"><button name="action" value="{{'disable' if u.enabled else 'enable'}}">{{'Disable' if u.enabled else 'Enable'}}</button><label>Role<select name="role">{% for role in ['viewer','operator','admin'] %}<option {{'selected' if u.role==role else ''}}>{{role}}</option>{% endfor %}</select></label><button name="action" value="role">Change role</button></form><form method="post" action="/manager/users"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="username" value="{{u.username}}"><label>New password<input name="password" type="password" required minlength="16" maxlength="128" autocomplete="new-password"></label><button name="action" value="reset">Reset password</button></form>{% endif %}</div>{% endfor %}</div>
-{% elif page=='branding' %}<div class="panel"><h2>Platform branding</h2><p class="notice">Change the displayed platform name and subtitle. No engine configuration is modified.</p><form method="post" action="/manager/branding"><input type="hidden" name="csrf" value="{{csrf}}"><label>Platform name<input required maxlength="60" name="name" value="{{brand.name}}"></label><label>Subtitle<input required maxlength="100" name="subtitle" value="{{brand.subtitle}}"></label><button>Save branding</button></form></div>
-{% elif page=='audit' %}<div class="panel"><h2>Audit trail</h2><p>Latest 200 recorded events since RC13, UTC. Retention up to 90 days / 10,000 events. Local operational log, not tamper-proof compliance storage.</p><p><a href="/manager/audit.csv">Export latest events CSV</a></p><table><tr><th>UTC Time</th><th>Event</th></tr>{% for row in events %}<tr><td>{{row.time}}</td><td>{{row.event}}</td></tr>{% else %}<tr><td colspan="2">No audit events recorded</td></tr>{% endfor %}</table></div>
+{% elif page=='account' %}<div class="panel"><h2>My account</h2><p>{{current_user}} · {{current_role}}</p>{% if current_role!='owner' %}<form action="/manager/password" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><label>Current password<input type="password" name="old" required autocomplete="current-password"></label><label>New password<input type="password" name="new" minlength="16" maxlength="128" required autocomplete="new-password"></label><label>Confirm new password<input type="password" name="confirm" required autocomplete="new-password"></label><button>Change password and sign out</button></form>{% else %}<p>Owner password remains root-managed.</p>{% endif %}<form action="/manager/revoke-sessions" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><button>Sign out all my sessions</button></form></div>
+{% elif page=='branding' %}<div class="panel"><h2>Platform branding</h2><p class="notice">Change the displayed platform name and subtitle. No engine configuration is modified.</p><form method="post" action="/manager/branding"><input type="hidden" name="csrf" value="{{csrf}}"><label>Platform name<input required maxlength="60" name="name" value="{{brand.name}}"></label><label>Subtitle<input required maxlength="100" name="subtitle" value="{{brand.subtitle}}"></label><button>Save branding</button></form></div><div class="panel"><h2>Logo and favicon</h2><p>Minimal non-interlaced RGB/RGBA PNG, 8 KiB maximum, logo up to 512×512 and favicon up to 128×128. Images are public on the login page.</p>{% for kind in ['logo','favicon'] %}<form action="/manager/brand-upload" method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="kind" value="{{kind}}"><label>{{kind}}<input type="file" name="image" accept="image/png"></label><button name="action" value="upload">Upload</button> <button name="action" value="remove">Remove</button></form>{% endfor %}</div>
+{% elif page=='audit' %}<div class="panel"><h2>Audit trail</h2><p>Latest 200 recorded events since RC14, UTC. Retention up to 90 days / 10,000 events. Local operational log, not tamper-proof compliance storage.</p><p><a href="/manager/audit.csv">Export latest events CSV</a></p><table><tr><th>UTC Time</th><th>Event</th><th>Actor</th></tr>{% for row in events %}<tr><td>{{row.time}}</td><td>{{row.event}}</td><td>{{row.actor}}</td></tr>{% else %}<tr><td colspan="2">No audit events recorded</td></tr>{% endfor %}</table></div>
 {% elif page=='security' %}<div class="panel"><h2>Management security</h2><table><tr><td>Authentication</td><td>Secure session over TLS</td></tr><tr><td>Public access</td><td>Configured by nginx</td></tr><tr><td>CSRF</td><td>Origin and token validation</td></tr><tr><td>Root operations</td><td>CLI only</td></tr><tr><td>TOTP MFA</td><td>{{'Enabled' if mfa else 'Not enrolled'}}</td></tr><tr><td>Multi-user RBAC</td><td>Owner / Admin / Operator / Viewer</td></tr></table></div>
 {% elif page=='backups' %}<div class="panel"><h2>Configuration backup workflow</h2><p>Root-only backup and rollback via control.py. Backups remain outside the web service.</p><pre>sudo ls -lht /var/backups/omnix-gostream/</pre><p>See README for recovery procedure.</p></div>
 {% elif page in ('player','multiview') %}<div class="panel"><h2>{{'Multi-view monitor' if page=='multiview' else 'Live playback'}}</h2><p class="notice">Verified input inventory; playback URLs are candidates and require the actual output stream, media domain, CORS and ICE configuration. {% if not player_ready %}Local player assets not installed. Native HLS fallback only.{% else %}Self-hosted OvenPlayer and HLS.js available.{% endif %} Click Start on each channel. No automatic playback.</p><form method="get" action="/manager/"><input type="hidden" name="page" value="{{page}}"><label>Virtual host<input name="host" required value="{{host}}"></label><label>Application<input name="app" required value="{{application}}"></label>{% if page=='multiview' %}<label>Channels<select name="channels">{% for n in [1,4,9,16] %}<option {{'selected' if n==channels else ''}}>{{n}}</option>{% endfor %}</select></label>{% else %}<label>Stream (optional)<input name="stream" value="{{stream}}"></label>{% endif %}<button>Load stream inventory</button></form><p><a href="/manager/?page=hosts">Browse virtual hosts</a></p></div><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,{{'300px' if channels<9 else '210px'}}),1fr));gap:10px">{% for p in playback %}<div class="panel media-tile" data-llhls="{{p.llhls}}" data-webrtc="{{p.webrtc}}" style="min-width:0;padding:12px"><h2>{{p.name}}</h2><div id="media-{{loop.index}}" class="media-surface" style="background:#142c40;aspect-ratio:16/9;width:100%"></div><label>Protocol<select class="media-protocol"><option value="webrtc">WebRTC</option><option value="hls">LLHLS</option></select></label><button type="button" class="media-start">Start</button> <button type="button" class="media-stop">Stop playback</button><p class="media-status" role="status">Idle</p><pre>{{p.llhls}}
 {{p.webrtc}}</pre></div>{% else %}<div class="panel">No verified streams returned.</div>{% endfor %}</div>{% if player_ready %}<script src="/manager/player/hls.js" defer></script><script src="/manager/player/ovenplayer.js" defer></script>{% endif %}<script src="/manager/player/control.js" defer></script>
 {% else %}<div class="panel"><h2>{{title}}</h2><div class="notice">This module is reserved for a later release. No simulated controls or unsupported server changes are exposed.</div></div>{% endif %}
-<footer>OMNIX GOSTREAM · RC13 · Self-hosted management plane</footer></main></div></body></html>"""
+<footer>OMNIX GOSTREAM · RC14 · Self-hosted management plane</footer></main></div></body></html>"""
 JS = r"""(()=>{
 const by=id=>document.getElementById(id);
 if(by('estimate')){
