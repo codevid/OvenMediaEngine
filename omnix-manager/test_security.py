@@ -132,4 +132,16 @@ class SecurityTests(unittest.TestCase):
         app.valid_account('operator01','a'*16,'operator')
         for username,password,role in [('admin','a'*16,'viewer'),('test','a'*16,'owner'),('../bad','a'*16,'viewer'),('test','short','admin')]:
             with self.assertRaises(ValueError): app.valid_account(username,password,role)
+    def test_rc12_playback_urls(self):
+        self.assertEqual(app.playback_urls('https://example.org','app','live'),{'llhls':'https://example.org:3334/app/live/llhls.m3u8','webrtc':'wss://example.org:3334/app/live'})
+        for origin in ('http://example.org','https://example.org/path','https://evil.example;'):
+            with self.assertRaises(ValueError): app.playback_urls(origin,'app','live')
+        with self.assertRaises(ValueError): app.playback_urls('https://example.org','app','../live')
+    def test_rc12_inventory(self):
+        with patch.object(app,'api_get',side_effect=[['default'],['app'],['s'+str(i) for i in range(20)]]):
+            self.assertEqual(len(app.playback_inventory('default','app','https://example.org')),20)
+    def test_rc12_player_permissions(self):
+        for role in ('owner','admin','operator','viewer'):
+            self.assertTrue(app.route_allowed(role,'/manager/player/control.js'))
+        self.assertFalse(app.route_allowed('unknown','/manager/player/control.js'))
 if __name__=='__main__': unittest.main()
