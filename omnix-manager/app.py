@@ -7,7 +7,7 @@ from xml.etree import ElementTree as ET
 import datetime, ssl, sqlite3, hashlib, hmac, struct, logging, csv, io, ipaddress
 from werkzeug.security import check_password_hash, generate_password_hash
 
-VERSION='1.0.0-rc'
+VERSION='1.0.0'
 app = Flask(__name__, static_folder=None)
 app.config['MAX_CONTENT_LENGTH'] = 16384
 BASE = Path('/var/lib/omnix-gostream')
@@ -692,7 +692,7 @@ def engine_control_rows():
     except ValueError: return [],'Set a valid root operations policy first'
     names=api_get(path)
     if not isinstance(names,list): return [],'Private engine API unavailable'
-    approved=set(termination_names()) if allowed_operation(host,application,'terminate') else set()
+    approved=(set(list_names(names)) if cfg.get('terminate_all') is True else set(termination_names())) if allowed_operation(host,application,'terminate') else set()
     cameras={'omxc-'+n for n in camera_sources()} if allowed_operation(host,application,'camera_stop') else set()
     return [{'name':n,'can_stop':n in approved or n in cameras,'camera':n in cameras} for n in list_names(names)],'Live inventory (up to 50 entries)'
 
@@ -719,7 +719,7 @@ def engine_stop():
     name=request.form.get('stream','')
     if not list_names([name]) or request.form.get('confirm_name')!=name or request.form.get('confirm')!='yes': abort(400)
     camera=name.startswith('omxc-') and name[5:] in camera_sources() and allowed_operation(host,application,'camera_stop')
-    approved=name in termination_names() and allowed_operation(host,application,'terminate')
+    approved=(cfg.get('terminate_all') is True or name in termination_names()) and allowed_operation(host,application,'terminate')
     if not (camera or approved): abort(403)
     try: path=stream_path(host,application,name)
     except ValueError: abort(400)
@@ -740,6 +740,7 @@ def engine_stop():
         except BlockingIOError: abort(409)
         inventory=api_get(path.rsplit('/',1)[0])
         if not isinstance(inventory,list) or name not in inventory: abort(409)
+        if operations_policy()!=cfg: abort(409)
         if camera and not approved:
             info=api_get(path)
             source=info.get('input',{}) if isinstance(info,dict) else {}
@@ -748,7 +749,9 @@ def engine_stop():
         audit('engine_stop_requested')
         accepted=delete_stream_request(host,application,name)
         audit('engine_stop_accepted' if accepted else 'engine_stop_unconfirmed')
-    return render_template_string('<!doctype html><meta charset="utf-8"><h1>{{title}}</h1><p>{{message}}</p><a href="/manager/?page=engine-control">Return to Engine Control</a>',title='Stop accepted' if accepted else 'Stop not confirmed',message='The sender may reconnect. Refresh inventory to verify.' if accepted else 'Check inventory before retrying.'),200 if accepted else 502
+        observed=api_get(path.rsplit('/',1)[0]) if accepted else None
+        observation=('Stream absent from refreshed inventory.' if name not in observed else 'Stream still present or reconnected.') if isinstance(observed,list) else 'Inventory not confirmed.'
+    return render_template_string('<!doctype html><meta charset="utf-8"><h1>{{title}}</h1><p>{{message}}</p><a href="/manager/?page=engine-control">Return to Engine Control</a>',title='Stop accepted' if accepted else 'Stop not confirmed',message=observation+' Publishers may reconnect.' if accepted else 'Check inventory before retrying.'),200 if accepted else 502
 
 def camera_sources():
     try: cfg=read_json(ETC/'camera-sources.json')
@@ -1331,7 +1334,7 @@ body{font-size:15px}.shell{grid-template-columns:268px minmax(0,1fr)}aside{paddi
 <div class="panel"><h2>CPU utilization per logical core</h2><p class="muted" id="sample-status">Collecting first sample…</p><div class="cores" id="cores"></div></div><div class="panel"><h2>Network throughput</h2><div id="network">Waiting for two samples…</div></div><script src="/manager/ui.js" defer></script>
 {% elif page=='expert' %}<div class="panel"><h2>Expert configuration workspace</h2><p class="notice">Edit bounded LLHLS settings and download a hash-bound maintenance draft. No engine restart is triggered by the browser.</p><form action="/manager/expert-plan" method="post"><input type="hidden" name="csrf" value="{{csrf}}">{% for k,v in fields.items() %}<label>{{k}}<input required name="{{k}}" type="number" step="{{'0.1' if k=='chunk' else '1'}}" value="{{v}}"></label>{% endfor %}<button>Export maintenance draft</button></form></div><div class="panel"><h2>CPU and worker policy</h2><table><tr><td>Logical CPU</td><td>{{metrics.get('CPU logical')}}</td></tr><tr><td>Worker count</td><td>Engine defaults — not changed</td></tr><tr><td>GPU acceleration</td><td>Not verified</td></tr></table><p><a href="/manager/?page=monitor">Inspect live CPU and network</a></p><p>Benchmark worker counts and transcoding in staging before applying. No automatic tuning.</p></div>
 {% elif page=='webrtc' %}<div class="panel"><h2>WebRTC deployment baseline</h2><table><tr><td>Signaling TCP</td><td>3333</td></tr><tr><td>TLS TCP</td><td>3334</td></tr><tr><td>ICE UDP</td><td>10000–10010</td></tr></table><p class="notice">Original discovery values, not a live XML read. Verify public ICE address and firewall before changing ports.</p><p><a href="/manager/?page=player">Playback URL reference</a></p></div>
-{% elif page=='engine-control' %}<div class="panel"><h2>Engine Control</h2><p class="notice">{{engine_status}}. Stop disconnects the active ingress and viewers may lose playback. Publishers may reconnect. Only root-approved names can be stopped by the Owner. No container restart or application deletion.</p><div class="actions"><a class="button secondary" href="/manager/?page=engine-control">Refresh inventory</a><a class="button secondary" href="/manager/?page=rtsp">Camera sources</a></div><table><tr><th>Stream</th><th>Status</th><th>Operation</th></tr>{% for item in engine_rows %}<tr><td>{{item.name}}</td><td>Present</td><td>{% if current_role=='owner' and item.can_stop %}<form action="/manager/engine-stop" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="stream" value="{{item.name}}"><label>Type stream name to confirm<input name="confirm_name" required autocomplete="off"></label><label>Owner password<input type="password" name="password" required autocomplete="current-password"></label><label class="check"><input type="checkbox" name="confirm" value="yes" required>I understand this interrupts live streaming</label><button class="danger">{{'Stop camera' if item.camera else 'Terminate stream'}}</button></form>{% else %}<span class="muted">Read only / not approved</span>{% endif %}</td></tr>{% else %}<tr><td colspan="3">No streams available</td></tr>{% endfor %}</table></div>
+{% elif page=='engine-control' %}<div class="panel"><h2>Engine Control</h2><p class="notice">{{engine_status}}. Stop disconnects the active ingress and viewers may lose playback. Publishers may reconnect. Only the Owner can stop streams authorized by the root policy (individual names or all streams in the configured application). No container restart or application deletion.</p><div class="actions"><a class="button secondary" href="/manager/?page=engine-control">Refresh inventory</a><a class="button secondary" href="/manager/?page=rtsp">Camera sources</a></div><table><tr><th>Stream</th><th>Status</th><th>Operation</th></tr>{% for item in engine_rows %}<tr><td>{{item.name}}</td><td>Present</td><td>{% if current_role=='owner' and item.can_stop %}<form action="/manager/engine-stop" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="stream" value="{{item.name}}"><label>Type stream name to confirm<input name="confirm_name" required autocomplete="off"></label><label>Owner password<input type="password" name="password" required autocomplete="current-password"></label><label class="check"><input type="checkbox" name="confirm" value="yes" required>I understand this interrupts live streaming</label><button class="danger">{{'Stop camera' if item.camera else 'Terminate stream'}}</button></form>{% else %}<span class="muted">Read only / not approved</span>{% endif %}</td></tr>{% else %}<tr><td colspan="3">No streams available</td></tr>{% endfor %}</table></div>
 {% elif page=='rtsp' %}<div class="panel"><h2>Approved RTSP cameras</h2><p class="notice">{{camera_status}}. <a href="/manager/?page=engine-control">Open Engine Control</a>. Requires RTSP Pull provider, private routed camera network and egress ACL. Only root-approved private IPv4 sources. Credentials never shown. Start is non-persistent. For approved stop operations, use Engine Control.</p><table><tr><th>Camera</th><th>Inventory</th><th>Action</th></tr>{% for c in cameras %}<tr><td>{{c.name}}</td><td>{{'Present' if c.active else 'Not observed'}}</td><td><form action="/manager/camera-start" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="camera" value="{{c.name}}"><label><input type="checkbox" name="confirm" value="yes" required>Confirm pull</label><button {{'disabled' if c.active else ''}}>Start pull</button></form></td></tr>{% else %}<tr><td colspan="3">No enabled cameras</td></tr>{% endfor %}</table></div>
 {% elif page=='library' %}<div class="panel"><h2>Recording library</h2><p class="notice">{{'Enabled' if library_ready else 'Disabled by root policy'}}. Only finalized MP4 files explicitly published by root. Up to 200 displayed, maximum download 2 GiB. No automatic deletion or recording-path traversal.</p><table><tr><th>File</th><th>MiB</th><th>Modified UTC</th><th>Playback / Download</th></tr>{% for f in library_files %}<tr><td>{{f.name}}</td><td>{{f.size}}</td><td>{{f.time}}</td><td><a href="/manager/recording-play?name={{f.name|urlencode}}">Play recording</a> · <a href="/manager/recording-download?name={{f.name|urlencode}}">Download MP4</a></td></tr>{% else %}<tr><td colspan="4">No published files</td></tr>{% endfor %}</table></div>
 {% elif page=='srt' %}<div class="panel"><h2>SRT ingest planning</h2><p class="notice">SRT is not enabled by RC19. The following values are proposed staging parameters, not current configuration.</p><table><tr><td>UDP port</td><td>9999 (verify availability)</td></tr><tr><td>Latency</td><td>Measure RTT and loss before tuning</td></tr><tr><td>Encryption</td><td>Configure a private passphrase on supported endpoints</td></tr></table><p>Confirm OME 0.20.0 provider schema and sender interoperability before enabling.</p></div>
