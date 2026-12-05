@@ -1,0 +1,21 @@
+name: Omnix Manager v1 QA
+on:
+  push:
+    branches: [omnix-gostream-manager-v1.0]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  manager-tests:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install distro dependencies
+        run: sudo apt-get update && sudo apt-get install -y python3-flask python3-qrcode python3-pil
+      - name: Validate syntax and test
+        working-directory: omnix-manager
+        run: |
+          bash -n update.sh
+          /usr/bin/python3 -m py_compile app.py control.py collect.py enable-api.py maintenance.py
+          /usr/bin/python3 -m unittest -v test_security
