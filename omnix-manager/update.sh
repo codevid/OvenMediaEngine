@@ -7,9 +7,11 @@ DEST=/opt/omnix-gostream
 [[ -f "$DEST/app.py" && -f /etc/omnix-gostream/password.hash ]]
 systemctl is-active --quiet omnix-gostream
 nginx -t
-/usr/bin/python3 -m py_compile app.py control.py collect.py
+/usr/bin/python3 -m py_compile app.py control.py collect.py maintenance.py
 /usr/bin/python3 -m unittest -v test_security
-BACKUP=$(mktemp -d /root/gostream-pre-rc7.XXXXXXXX)
+/usr/bin/python3 maintenance.py preflight
+/usr/bin/python3 maintenance.py backup
+BACKUP=$(mktemp -d /root/gostream-pre-rc19.XXXXXXXX)
 cp -a "$DEST/app.py" "$BACKUP/app.py"
 echo "Rollback copy: $BACKUP/app.py"
 install -d -o gostream -g gostream -m 0700 /var/lib/omnix-gostream/auth
@@ -90,4 +92,4 @@ systemctl daemon-reload
 systemctl start omnix-gostream-analytics.service
 systemctl enable --now omnix-gostream-analytics.timer
 trap - ERR
-echo "RC7 manager installed. Verify authenticated dashboard, reports and streaming playback. OME untouched."
+echo "RC19 manager installed. Verify authenticated dashboard, reports and streaming playback. OME untouched."
